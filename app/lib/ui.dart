@@ -1,0 +1,201 @@
+import 'package:flutter/material.dart';
+
+String rub(num kop) {
+  final rubles = (kop / 100).round();
+  final s = rubles.toString();
+  final buf = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) {
+      buf.write('\u00A0');
+    }
+    buf.write(s[i]);
+  }
+  return '$buf\u00A0₽';
+}
+
+String two(int n) => n < 10 ? '0$n' : '$n';
+
+String fmtDate(int epochSeconds) {
+  final d = DateTime.fromMillisecondsSinceEpoch(epochSeconds * 1000);
+  return '${two(d.day)}.${two(d.month)} ${two(d.hour)}:${two(d.minute)}';
+}
+
+const Map<String, String> kStatusLabels = {
+  'awaiting_payment': 'Ожидает оплаты',
+  'open': 'Ищем исполнителя',
+  'accepted': 'Исполнитель назначен',
+  'en_route': 'Исполнитель в пути',
+  'arrived': 'Исполнитель на месте',
+  'done': 'Ждёт подтверждения',
+  'paid_out': 'Выполнена',
+  'cancelled': 'Отменена',
+  'disputed': 'Спор',
+  'refunded': 'Возврат средств',
+  'expired': 'Истекла',
+};
+
+String statusLabel(String s) => kStatusLabels[s] ?? s;
+
+Color statusColor(String s) {
+  switch (s) {
+    case 'paid_out':
+      return Colors.green;
+    case 'cancelled':
+    case 'expired':
+    case 'refunded':
+      return Colors.grey;
+    case 'disputed':
+      return Colors.red;
+    case 'done':
+      return Colors.orange;
+    default:
+      return Colors.blue;
+  }
+}
+
+void toast(BuildContext context, String msg) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(msg)));
+}
+
+Future<bool> askConfirm(BuildContext context, String title, String text) async {
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: Text(text),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Нет')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Да')),
+      ],
+    ),
+  );
+  return r == true;
+}
+
+Future<String?> askText(BuildContext context, String title, String hint) async {
+  final c = TextEditingController();
+  final r = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextField(controller: c, maxLines: 3, decoration: InputDecoration(hintText: hint)),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('Отправить')),
+      ],
+    ),
+  );
+  return r;
+}
+
+/// Выпадающий список с подписью.
+class PickerField extends StatelessWidget {
+  final String label;
+  final String? value;
+  final List<MapEntry<String, String>> items;
+  final ValueChanged<String?> onChanged;
+
+  const PickerField({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.items,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final has = items.any((e) => e.key == value);
+    return InputDecorator(
+      decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          isExpanded: true,
+          value: has ? value : null,
+          hint: const Text('Выберите'),
+          items: items
+              .map((e) => DropdownMenuItem<String>(
+                  value: e.key, child: Text(e.value, overflow: TextOverflow.ellipsis)))
+              .toList(),
+          onChanged: onChanged,
+        ),
+      ),
+    );
+  }
+}
+
+class ErrorView extends StatelessWidget {
+  final String message;
+  final VoidCallback onRetry;
+  const ErrorView({super.key, required this.message, required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            FilledButton(onPressed: onRetry, child: const Text('Повторить')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class OrderCard extends StatelessWidget {
+  final Map<String, dynamic> order;
+  final VoidCallback onTap;
+  const OrderCard({super.key, required this.order, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final status = order['status'] as String;
+    final amount = order['price'] ?? order['payout'];
+    final km = order['distance_km'];
+    final color = statusColor(status);
+    return Card(
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(order['waste_label'] as String,
+                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+                  ),
+                  if (amount != null)
+                    Text(rub(amount as num),
+                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text('${order['district_name']} р-н · ${fmtDate(order['scheduled_at'] as int)}'
+                  '${km != null ? ' · $km км' : ''}'),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: color.withAlpha(30),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text(statusLabel(status),
+                    style: TextStyle(color: color, fontWeight: FontWeight.w600, fontSize: 13)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

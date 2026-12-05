@@ -1,0 +1,618 @@
+// Мусор СПб — бэкенд MVP. Без внешних зависимостей: Node.js 22+ (node:sqlite).
+// Деньги — в копейках. Оплата: демо-провайдер (MOCK_PAYMENTS=1) либо внешний через вебхук.
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+
+export const DISTRICTS = [
+  ['admiralteysky', 'Адмиралтейский', 59.910, 30.270],
+  ['vasileostrovsky', 'Василеостровский', 59.942, 30.250],
+  ['vyborgsky', 'Выборгский', 60.040, 30.330],
+  ['kalininsky', 'Калининский', 60.010, 30.400],
+  ['kirovsky', 'Кировский', 59.870, 30.250],
+  ['kolpinsky', 'Колпинский', 59.740, 30.590],
+  ['krasnogvardeysky', 'Красногвардейский', 59.950, 30.470],
+  ['krasnoselsky', 'Красносельский', 59.840, 30.130],
+  ['kronshtadtsky', 'Кронштадтский', 60.000, 29.770],
+  ['kurortny', 'Курортный', 60.170, 29.970],
+  ['moskovsky', 'Московский', 59.850, 30.320],
+  ['nevsky', 'Невский', 59.900, 30.470],
+  ['petrogradsky', 'Петроградский', 59.965, 30.310],
+  ['petrodvortsovy', 'Петродворцовый', 59.880, 29.910],
+  ['primorsky', 'Приморский', 60.010, 30.250],
+  ['pushkinsky', 'Пушкинский', 59.720, 30.420],
+  ['frunzensky', 'Фрунзенский', 59.870, 30.380],
+  ['tsentralny', 'Центральный', 59.935, 30.360],
+].map(([id, name, lat, lng]) => ({ id, name, lat, lng }));
+
+// licensed: перевозка отходов требует лицензии — такие типы берут только ИП/ООО с номером лицензии.
+export const TYPES = [
+  { id: 'carry_out', label: 'Вынос мусора (до контейнера)', licensed: false },
+  { id: 'household', label: 'Вывоз бытового мусора', licensed: true },
+  { id: 'bulky', label: 'Вывоз крупногабарита', licensed: true },
+  { id: 'construction', label: 'Вывоз строительного мусора', licensed: true },
+];
+export const VOLUMES = [
+  { id: 's', label: 'Небольшой: до 3 пакетов (≈0,5 м³)' },
+  { id: 'm', label: 'Средний: до 8 пакетов (≈2 м³)' },
+  { id: 'l', label: 'Большой: до 15 пакетов (≈5 м³)' },
+];
+// ТАРИФЫ — плейсхолдеры в копейках. Перед запуском замените на свои.
+export const TARIFF = {
+  carry_out: { s: 25000, m: 40000, l: 65000 },
+  household: { s: 90000, m: 180000, l: 350000 },
+  bulky: { s: 120000, m: 220000, l: 400000 },
+  construction: { s: 150000, m: 300000, l: 550000 },
+};
+export const FLOOR_SURCHARGE = 3000; // за каждый этаж выше первого без лифта
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, phone TEXT UNIQUE NOT NULL, role TEXT NOT NULL, name TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS codes (phone TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS contractors (user_id TEXT PRIMARY KEY, legal_type TEXT, inn TEXT, waste_license TEXT, verified INTEGER NOT NULL DEFAULT 0, rating REAL NOT NULL DEFAULT 0, rating_count INTEGER NOT NULL DEFAULT 0, penalty INTEGER NOT NULL DEFAULT 0, home_district TEXT);
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, contractor_id TEXT, status TEXT NOT NULL,
+  waste_type TEXT NOT NULL, volume TEXT NOT NULL, floor INTEGER NOT NULL, elevator INTEGER NOT NULL,
+  district TEXT NOT NULL, address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
+  scheduled_at INTEGER NOT NULL, comment TEXT, price INTEGER NOT NULL, commission INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER);
+CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id);
+CREATE INDEX IF NOT EXISTS orders_contractor ON orders(contractor_id);
+CREATE TABLE IF NOT EXISTS photos (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, kind TEXT NOT NULL, file TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL, actor_id TEXT, from_status TEXT, to_status TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, status TEXT NOT NULL, amount INTEGER NOT NULL, refund INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS payouts (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, contractor_id TEXT NOT NULL, amount INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, author_id TEXT NOT NULL, target_id TEXT NOT NULL, stars INTEGER NOT NULL, text TEXT, created_at INTEGER NOT NULL, UNIQUE(order_id, author_id));
+CREATE TABLE IF NOT EXISTS disputes (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, opened_by TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, resolution TEXT, created_at INTEGER NOT NULL);
+`;
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const now = () => Math.floor(Date.now() / 1000);
+const uid = () => crypto.randomUUID();
+const bad = (m) => new HttpError(400, m);
+
+function normPhone(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 11 && d[0] === '8') d = '7' + d.slice(1);
+  if (d.length === 10) d = '7' + d;
+  if (!/^7\d{10}$/.test(d)) throw bad('Неверный номер телефона');
+  return d;
+}
+function safeEq(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+function haversineKm(aLat, aLng, bLat, bLng) {
+  const r = (v) => (v * Math.PI) / 180;
+  const dLat = r(bLat - aLat), dLng = r(bLng - aLng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(aLat)) * Math.cos(r(bLat)) * Math.sin(dLng / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+export function calcPrice(type, volume, floor, elevator) {
+  const base = TARIFF[type]?.[volume];
+  if (base == null) throw bad('Неверный тип или объём');
+  const extra = elevator ? 0 : Math.min(Math.max(floor - 1, 0), 10) * FLOOR_SURCHARGE;
+  return base + extra;
+}
+
+export function start(opts = {}) {
+  const env = process.env;
+  const cfg = {
+    port: opts.port ?? +(env.PORT || 3000),
+    dataDir: opts.dataDir ?? env.DATA_DIR ?? './data',
+    adminToken: opts.adminToken ?? env.ADMIN_TOKEN ?? '',
+    publicUrl: opts.publicUrl ?? env.PUBLIC_URL ?? '',
+    devCode: opts.devCode ?? env.DEV_CODE ?? '',
+    smsruApiId: opts.smsruApiId ?? env.SMSRU_API_ID ?? '',
+    commission: opts.commission ?? +(env.COMMISSION_PERCENT || 15),
+    enabledTypes: (opts.enabledTypes ?? env.ENABLED_TYPES ?? 'carry_out').split(',').map((s) => s.trim()),
+    autoConfirmHours: opts.autoConfirmHours ?? +(env.AUTO_CONFIRM_HOURS || 24),
+    mockPayments: (opts.mockPayments ?? env.MOCK_PAYMENTS ?? '1') === '1',
+    webhookSecret: opts.webhookSecret ?? env.WEBHOOK_SECRET ?? '',
+    noTimer: opts.noTimer ?? false,
+  };
+  const uploadsDir = path.join(cfg.dataDir, 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const db = new DatabaseSync(path.join(cfg.dataDir, 'app.db'));
+  db.exec('PRAGMA journal_mode=WAL;');
+  db.exec(SCHEMA);
+
+  const server = http.createServer((req, res) => { handle(req, res); });
+  const baseUrl = () => cfg.publicUrl || `http://localhost:${server.address().port}`;
+  const one = (sql, ...p) => db.prepare(sql).get(...p);
+  const all = (sql, ...p) => db.prepare(sql).all(...p);
+  const run = (sql, ...p) => db.prepare(sql).run(...p);
+  const tx = (fn) => {
+    db.exec('BEGIN IMMEDIATE');
+    try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+  };
+
+  // ---------- роутер ----------
+  const routes = [];
+  const add = (method, p, auth, fn) => {
+    const keys = [];
+    const re = new RegExp('^' + p.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
+    routes.push({ method, re, keys, auth, fn });
+  };
+  function readJson(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = []; let size = 0;
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > 25 * 1024 * 1024) { reject(new HttpError(413, 'Слишком большой запрос')); req.destroy(); return; }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        if (!chunks.length) return resolve({});
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(bad('Некорректный JSON')); }
+      });
+      req.on('error', reject);
+    });
+  }
+  function send(res, status, data) {
+    const body = JSON.stringify(data);
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(body);
+  }
+  function authUser(req) {
+    const h = req.headers.authorization || '';
+    const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+    if (!token) throw new HttpError(401, 'Требуется вход');
+    const u = one('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?', token);
+    if (!u) throw new HttpError(401, 'Сессия истекла. Войдите заново');
+    return u;
+  }
+  async function handle(req, res) {
+    try {
+      const url = new URL(req.url, 'http://x');
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = r.re.exec(url.pathname);
+        if (!m) continue;
+        const params = {};
+        r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+        const ctx = { req, url, params, user: null, body: {} };
+        if (r.auth === 'admin') {
+          if (!cfg.adminToken || !safeEq(req.headers['x-admin-token'] || '', cfg.adminToken)) throw new HttpError(403, 'Нет доступа');
+        } else if (r.auth) {
+          ctx.user = authUser(req);
+          if (r.auth !== 'any' && ctx.user.role !== r.auth) throw new HttpError(403, 'Недоступно для вашей роли');
+        }
+        if (req.method === 'POST') ctx.body = await readJson(req);
+        const out = await r.fn(ctx);
+        if (out && out.raw) { res.writeHead(out.status || 200, { 'Content-Type': out.type }); res.end(out.body); } else send(res, 200, out ?? { ok: true });
+        return;
+      }
+      throw new HttpError(404, 'Не найдено');
+    } catch (e) {
+      if (e instanceof HttpError) return send(res, e.status, { error: e.message });
+      console.error(e);
+      send(res, 500, { error: 'Внутренняя ошибка сервера' });
+    }
+  }
+
+  // ---------- вспомогательное ----------
+  const districtOf = (id) => DISTRICTS.find((d) => d.id === id);
+  const getOrder = (id) => one('SELECT * FROM orders WHERE id = ?', id);
+  const profileOf = (id) => one('SELECT * FROM contractors WHERE user_id = ?', id);
+  function publicUser(u) {
+    const out = { id: u.id, phone: u.phone, role: u.role, name: u.name || '' };
+    if (u.role === 'contractor') {
+      const p = profileOf(u.id) || {};
+      out.profile = { legal_type: p.legal_type || '', inn: p.inn || '', waste_license: p.waste_license || '', verified: !!p.verified, rating: p.rating || 0, rating_count: p.rating_count || 0, penalty: p.penalty || 0, home_district: p.home_district || '' };
+    }
+    return out;
+  }
+  function logEvent(orderId, actorId, from, to) {
+    run('INSERT INTO events(order_id, actor_id, from_status, to_status, at) VALUES (?,?,?,?,?)', orderId, actorId, from, to, now());
+  }
+  // Атомарная смена статуса: меняется только если текущий статус в списке from.
+  function transition(id, from, to, actorId, extra = {}) {
+    const fromArr = Array.isArray(from) ? from : [from];
+    const o = getOrder(id);
+    const cols = Object.keys(extra);
+    const sql = `UPDATE orders SET status=?, updated_at=?${cols.map((c) => `, ${c}=?`).join('')} WHERE id=? AND status IN (${fromArr.map(() => '?').join(',')})`;
+    const r = run(sql, to, now(), ...cols.map((c) => extra[c]), id, ...fromArr);
+    if (r.changes !== 1) throw new HttpError(409, 'Статус заявки уже изменился. Обновите экран');
+    logEvent(id, actorId, o?.status ?? null, to);
+  }
+  const takeCommission = (amount) => Math.floor((amount * cfg.commission) / 100);
+
+  function markPaid(paymentId) {
+    tx(() => {
+      const p = one('SELECT * FROM payments WHERE id = ?', paymentId);
+      if (!p) throw new HttpError(404, 'Платёж не найден');
+      if (p.status === 'succeeded') return;
+      if (p.status !== 'pending') throw new HttpError(409, 'Платёж уже закрыт');
+      const o = getOrder(p.order_id);
+      if (o.status !== 'awaiting_payment') throw new HttpError(409, 'Заявка уже закрыта');
+      run("UPDATE payments SET status='succeeded' WHERE id=?", paymentId);
+      transition(o.id, 'awaiting_payment', 'open', null);
+    });
+  }
+  function refund(orderId, amount) {
+    run("UPDATE payments SET refund = ?, status = CASE WHEN ? >= amount THEN 'refunded' ELSE 'partially_refunded' END WHERE order_id = ? AND status IN ('succeeded','partially_refunded')", amount, amount, orderId);
+  }
+  // Выплата исполнителю: ДЕМО (в боевом режиме здесь вызов API «Безопасной сделки»).
+  function settle(orderId, actorId) {
+    tx(() => {
+      const o = getOrder(orderId);
+      if (!o || !['done', 'disputed'].includes(o.status)) throw new HttpError(409, 'Нельзя завершить заявку в этом статусе');
+      run('INSERT INTO payouts(id, order_id, contractor_id, amount, kind, status, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, o.contractor_id, o.price - o.commission, 'work', 'paid', now());
+      transition(o.id, ['done', 'disputed'], 'paid_out', actorId);
+    });
+  }
+
+  function savePhoto(orderId, kind, b64) {
+    const buf = Buffer.from(String(b64 || ''), 'base64');
+    if (buf.length < 100 || buf.length > 8 * 1024 * 1024) throw bad('Недопустимый размер фото');
+    const ext = buf[0] === 0xff && buf[1] === 0xd8 ? 'jpg' : buf[0] === 0x89 && buf[1] === 0x50 ? 'png' : null;
+    if (!ext) throw bad('Поддерживаются только JPEG и PNG');
+    const file = `${uid()}.${ext}`;
+    fs.writeFileSync(path.join(uploadsDir, file), buf);
+    run('INSERT INTO photos(id, order_id, kind, file, created_at) VALUES (?,?,?,?,?)', uid(), orderId, kind, file, now());
+  }
+
+  function actionsFor(o, viewer, isCustomer, isContractor) {
+    const s = o.status, a = [];
+    if (isCustomer) {
+      if (s === 'awaiting_payment') a.push('pay', 'cancel');
+      else if (s === 'open') a.push('cancel');
+      else if (['accepted', 'en_route', 'arrived'].includes(s)) a.push('cancel_fee');
+      else if (s === 'done') a.push('confirm', 'dispute');
+      else if (s === 'paid_out' && !one('SELECT 1 AS x FROM reviews WHERE order_id=? AND author_id=?', o.id, viewer.id)) a.push('review');
+    } else if (viewer.role === 'contractor') {
+      if (s === 'open' && !o.contractor_id) a.push('accept');
+      if (isContractor) {
+        if (s === 'accepted') a.push('en_route', 'release');
+        if (s === 'en_route') a.push('arrived', 'release');
+        if (s === 'arrived') a.push('add_after_photo', 'done');
+      }
+    }
+    return a;
+  }
+  function shapeOrder(o, viewer) {
+    const isCustomer = viewer.role === 'customer' && o.customer_id === viewer.id;
+    const isContractor = viewer.role === 'contractor' && o.contractor_id === viewer.id;
+    const d = districtOf(o.district);
+    const out = {
+      id: o.id, status: o.status, waste_type: o.waste_type,
+      waste_label: TYPES.find((t) => t.id === o.waste_type)?.label ?? o.waste_type,
+      volume: o.volume, volume_label: VOLUMES.find((v) => v.id === o.volume)?.label ?? o.volume,
+      floor: o.floor, elevator: !!o.elevator, district: o.district, district_name: d?.name ?? '',
+      scheduled_at: o.scheduled_at, created_at: o.created_at,
+      photos: all('SELECT kind, file FROM photos WHERE order_id = ? ORDER BY created_at', o.id).map((p) => ({ kind: p.kind, url: `${baseUrl()}/uploads/${p.file}` })),
+      actions: actionsFor(o, viewer, isCustomer, isContractor),
+    };
+    if (viewer.role === 'customer') out.price = o.price; else out.payout = o.price - o.commission;
+    if (isCustomer || isContractor) { out.address = o.address; out.comment = o.comment || ''; }
+    if (isContractor) {
+      const c = one('SELECT name, phone FROM users WHERE id = ?', o.customer_id);
+      out.customer_name = c?.name || ''; out.customer_phone = c?.phone || '';
+    }
+    if (isCustomer && o.contractor_id) {
+      const c = one('SELECT name, phone FROM users WHERE id = ?', o.contractor_id);
+      const p = profileOf(o.contractor_id);
+      out.contractor = { name: c?.name || '', phone: c?.phone || '', rating: p?.rating || 0 };
+    }
+    if (isCustomer && o.status === 'awaiting_payment') {
+      const p = one("SELECT id FROM payments WHERE order_id = ? AND status = 'pending'", o.id);
+      if (p) out.pay_url = `${baseUrl()}/pay/${p.id}`;
+    }
+    return out;
+  }
+  function contractorCanTake(userId, wasteType) {
+    const t = TYPES.find((x) => x.id === wasteType);
+    if (!t || !cfg.enabledTypes.includes(t.id)) return false;
+    if (!t.licensed) return true;
+    const p = profileOf(userId);
+    return !!(p && ['ip', 'ooo'].includes(p.legal_type) && p.waste_license);
+  }
+
+  // ---------- публичные ----------
+  add('GET', '/health', null, () => ({ ok: true }));
+  add('GET', '/config', null, () => ({
+    city: 'Санкт-Петербург', districts: DISTRICTS,
+    types: TYPES.filter((t) => cfg.enabledTypes.includes(t.id)), volumes: VOLUMES,
+    tariff: TARIFF, floor_surcharge: FLOOR_SURCHARGE, commission_percent: cfg.commission,
+  }));
+  add('GET', '/uploads/:file', null, ({ params }) => {
+    if (!/^[a-f0-9-]+\.(jpg|png)$/.test(params.file)) throw new HttpError(404, 'Не найдено');
+    const f = path.join(uploadsDir, params.file);
+    if (!fs.existsSync(f)) throw new HttpError(404, 'Не найдено');
+    return { raw: true, type: params.file.endsWith('png') ? 'image/png' : 'image/jpeg', body: fs.readFileSync(f) };
+  });
+
+  async function sendSms(phone, text) {
+    if (!cfg.smsruApiId) throw new HttpError(503, 'SMS-провайдер не настроен');
+    const r = await fetch(`https://sms.ru/sms/send?api_id=${encodeURIComponent(cfg.smsruApiId)}&to=${phone}&msg=${encodeURIComponent(text)}&json=1`);
+    const j = await r.json().catch(() => ({}));
+    if (j.status !== 'OK') throw new HttpError(502, 'Не удалось отправить SMS');
+  }
+  add('POST', '/auth/send', null, async ({ body }) => {
+    const phone = normPhone(body.phone);
+    const t = now();
+    const row = one('SELECT * FROM codes WHERE phone = ?', phone);
+    if (row && t - row.sent_at < 60) throw new HttpError(429, 'Код уже отправлен. Подождите минуту');
+    const code = cfg.devCode || String(crypto.randomInt(1000, 10000));
+    run('INSERT INTO codes(phone, code, expires_at, attempts, sent_at) VALUES (?,?,?,?,?) ON CONFLICT(phone) DO UPDATE SET code=excluded.code, expires_at=excluded.expires_at, attempts=0, sent_at=excluded.sent_at', phone, code, t + 300, 0, t);
+    if (!cfg.devCode) await sendSms(phone, `Код входа: ${code}`);
+    return { ok: true };
+  });
+  add('POST', '/auth/verify', null, ({ body }) => {
+    const phone = normPhone(body.phone);
+    const row = one('SELECT * FROM codes WHERE phone = ?', phone);
+    if (!row || row.expires_at < now()) throw bad('Код не найден или устарел. Запросите новый');
+    if (row.attempts >= 5) throw new HttpError(429, 'Слишком много попыток. Запросите новый код');
+    if (!safeEq(body.code ?? '', row.code)) {
+      run('UPDATE codes SET attempts = attempts + 1 WHERE phone = ?', phone);
+      throw bad('Неверный код');
+    }
+    run('DELETE FROM codes WHERE phone = ?', phone);
+    let user = one('SELECT * FROM users WHERE phone = ?', phone);
+    if (!user) {
+      if (!['customer', 'contractor'].includes(body.role)) throw bad('Выберите роль');
+      const id = uid();
+      run('INSERT INTO users(id, phone, role, name, created_at) VALUES (?,?,?,?,?)', id, phone, body.role, String(body.name || '').slice(0, 60), now());
+      if (body.role === 'contractor') run('INSERT INTO contractors(user_id) VALUES (?)', id);
+      user = one('SELECT * FROM users WHERE id = ?', id);
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    run('INSERT INTO sessions(token, user_id, created_at) VALUES (?,?,?)', token, user.id, now());
+    return { token, user: publicUser(user) };
+  });
+
+  // ---------- профиль ----------
+  add('GET', '/me', 'any', ({ user }) => publicUser(user));
+  add('POST', '/me', 'any', ({ user, body }) => {
+    if (body.name !== undefined) run('UPDATE users SET name = ? WHERE id = ?', String(body.name).slice(0, 60), user.id);
+    if (user.role === 'contractor') {
+      const p = profileOf(user.id);
+      const legal = body.legal_type ?? p.legal_type ?? '';
+      const inn = body.inn ?? p.inn ?? '';
+      const lic = String(body.waste_license ?? p.waste_license ?? '').slice(0, 60);
+      const home = body.home_district ?? p.home_district ?? '';
+      if (legal && !['npd', 'ip', 'ooo'].includes(legal)) throw bad('Неверный тип исполнителя');
+      if (inn && !/^(\d{10}|\d{12})$/.test(inn)) throw bad('ИНН: 10 или 12 цифр');
+      if (home && !districtOf(home)) throw bad('Неверный район');
+      const changed = legal !== (p.legal_type ?? '') || inn !== (p.inn ?? '') || lic !== (p.waste_license ?? '');
+      run('UPDATE contractors SET legal_type=?, inn=?, waste_license=?, home_district=?, verified = CASE WHEN ? THEN 0 ELSE verified END WHERE user_id=?', legal, inn, lic, home, changed ? 1 : 0, user.id);
+    }
+    return publicUser(one('SELECT * FROM users WHERE id = ?', user.id));
+  });
+
+  // ---------- заявки ----------
+  add('POST', '/orders', 'customer', ({ user, body }) => {
+    if (!cfg.mockPayments) throw new HttpError(503, 'Платёжный провайдер не подключён');
+    const type = body.waste_type, volume = body.volume;
+    if (!cfg.enabledTypes.includes(type)) throw bad('Этот тип заявок пока недоступен');
+    if (!VOLUMES.some((v) => v.id === volume)) throw bad('Выберите объём');
+    const d = districtOf(body.district);
+    if (!d) throw bad('Выберите район');
+    const address = String(body.address || '').trim();
+    if (address.length < 5 || address.length > 200) throw bad('Укажите адрес (улица, дом, квартира)');
+    const floor = Number.isInteger(body.floor) ? body.floor : 1;
+    if (floor < 1 || floor > 40) throw bad('Неверный этаж');
+    const elevator = !!body.elevator;
+    const scheduled = Number(body.scheduled_at);
+    if (!Number.isFinite(scheduled) || scheduled < now() - 60) throw bad('Выберите время в будущем');
+    const photos = Array.isArray(body.photos) ? body.photos : [];
+    if (photos.length < 1 || photos.length > 5) throw bad('Добавьте от 1 до 5 фото «до»');
+    const price = calcPrice(type, volume, floor, elevator);
+    const id = uid(), payId = uid(), t = now();
+    tx(() => {
+      run('INSERT INTO orders(id, customer_id, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        id, user.id, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, d.lat, d.lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
+      run('INSERT INTO payments(id, order_id, status, amount, provider, created_at) VALUES (?,?,?,?,?,?)', payId, id, 'pending', price, 'mock', t);
+      logEvent(id, user.id, null, 'awaiting_payment');
+      photos.forEach((p) => savePhoto(id, 'before', p));
+    });
+    return shapeOrder(getOrder(id), user);
+  });
+  add('GET', '/orders/mine', 'any', ({ user }) => {
+    const col = user.role === 'customer' ? 'customer_id' : 'contractor_id';
+    return all(`SELECT * FROM orders WHERE ${col} = ? ORDER BY created_at DESC LIMIT 100`, user.id).map((o) => shapeOrder(o, user));
+  });
+  add('GET', '/orders/nearby', 'contractor', ({ user, url }) => {
+    const prof = profileOf(user.id);
+    const d = districtOf(url.searchParams.get('district') || prof?.home_district || 'tsentralny') || districtOf('tsentralny');
+    const maxKm = Math.min(Number(url.searchParams.get('max_km')) || 60, 200);
+    return all("SELECT * FROM orders WHERE status = 'open' AND contractor_id IS NULL")
+      .filter((o) => contractorCanTake(user.id, o.waste_type))
+      .map((o) => ({ o, km: haversineKm(d.lat, d.lng, o.lat, o.lng) }))
+      .filter((x) => x.km <= maxKm)
+      .sort((a, b) => a.km - b.km || a.o.scheduled_at - b.o.scheduled_at)
+      .map((x) => ({ ...shapeOrder(x.o, user), distance_km: Math.round(x.km * 10) / 10 }));
+  });
+  add('GET', '/orders/:id', 'any', ({ user, params }) => {
+    const o = getOrder(params.id);
+    const ok = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id || (o.status === 'open' && !o.contractor_id));
+    if (!ok) throw new HttpError(404, 'Заявка не найдена');
+    return shapeOrder(o, user);
+  });
+  add('POST', '/orders/:id/accept', 'contractor', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o) throw new HttpError(404, 'Заявка не найдена');
+    const p = profileOf(user.id);
+    if (!p?.verified) throw new HttpError(403, 'Профиль ещё не проверен администратором');
+    if (p.penalty >= 5) throw new HttpError(403, 'Приём заявок временно ограничен из-за штрафных баллов');
+    if (!contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Для этого типа работ нужна лицензия (ИП/ООО)');
+    const active = one("SELECT COUNT(*) AS n FROM orders WHERE contractor_id = ? AND status IN ('accepted','en_route','arrived')", user.id).n;
+    if (active >= 3) throw new HttpError(409, 'Не более 3 активных заявок одновременно');
+    tx(() => transition(o.id, 'open', 'accepted', user.id, { contractor_id: user.id }));
+    return shapeOrder(getOrder(o.id), user);
+  });
+  const NEXT = { en_route: 'accepted', arrived: 'en_route', done: 'arrived' };
+  add('POST', '/orders/:id/status', 'contractor', ({ user, params, body }) => {
+    const o = getOrder(params.id);
+    if (!o || o.contractor_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    const to = body.status;
+    if (!NEXT[to]) throw bad('Неверный статус');
+    if (o.status !== NEXT[to]) throw new HttpError(409, 'Этот шаг сейчас недоступен. Обновите экран');
+    if (to === 'done' && one("SELECT COUNT(*) AS n FROM photos WHERE order_id = ? AND kind = 'after'", o.id).n < 1) throw bad('Сначала добавьте фото «после»');
+    tx(() => transition(o.id, NEXT[to], to, user.id, to === 'done' ? { done_at: now() } : {}));
+    return shapeOrder(getOrder(o.id), user);
+  });
+  add('POST', '/orders/:id/photos', 'any', ({ user, params, body }) => {
+    const o = getOrder(params.id);
+    const mine = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id);
+    if (!mine) throw new HttpError(404, 'Заявка не найдена');
+    const kind = user.role === 'customer' ? 'before' : 'after';
+    if (kind === 'before' && !['awaiting_payment', 'open'].includes(o.status)) throw new HttpError(409, 'Фото «до» уже нельзя менять');
+    if (kind === 'after' && o.status !== 'arrived') throw new HttpError(409, 'Фото «после» добавляется на месте');
+    if (one('SELECT COUNT(*) AS n FROM photos WHERE order_id = ? AND kind = ?', o.id, kind).n >= 10) throw bad('Слишком много фото');
+    savePhoto(o.id, kind, body.data);
+    return shapeOrder(getOrder(o.id), user);
+  });
+  add('POST', '/orders/:id/release', 'contractor', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o || o.contractor_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    tx(() => {
+      transition(o.id, ['accepted', 'en_route'], 'open', user.id, { contractor_id: null });
+      run('UPDATE contractors SET penalty = penalty + 1 WHERE user_id = ?', user.id);
+    });
+    return { ok: true };
+  });
+  add('POST', '/orders/:id/confirm', 'customer', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    settle(o.id, user.id);
+    return shapeOrder(getOrder(o.id), user);
+  });
+  add('POST', '/orders/:id/cancel', 'customer', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    tx(() => {
+      if (o.status === 'awaiting_payment') {
+        transition(o.id, 'awaiting_payment', 'cancelled', user.id);
+        run("UPDATE payments SET status = 'cancelled' WHERE order_id = ? AND status = 'pending'", o.id);
+      } else if (o.status === 'open') {
+        transition(o.id, 'open', 'cancelled', user.id);
+        refund(o.id, o.price);
+      } else if (['accepted', 'en_route', 'arrived'].includes(o.status)) {
+        const fee = Math.floor(o.price * 0.2); // штраф за отмену после принятия — 20%
+        transition(o.id, ['accepted', 'en_route', 'arrived'], 'cancelled', user.id);
+        run('INSERT INTO payouts(id, order_id, contractor_id, amount, kind, status, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, o.contractor_id, fee - takeCommission(fee), 'cancel_fee', 'paid', now());
+        refund(o.id, o.price - fee);
+      } else throw new HttpError(409, 'Заявку в этом статусе отменить нельзя');
+    });
+    return shapeOrder(getOrder(o.id), user);
+  });
+  add('POST', '/orders/:id/dispute', 'customer', ({ user, params, body }) => {
+    const o = getOrder(params.id);
+    if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    const reason = String(body.reason || '').trim();
+    if (reason.length < 5) throw bad('Опишите, что не так (минимум 5 символов)');
+    tx(() => {
+      transition(o.id, 'done', 'disputed', user.id);
+      run('INSERT INTO disputes(id, order_id, opened_by, reason, status, created_at) VALUES (?,?,?,?,?,?)', uid(), o.id, user.id, reason.slice(0, 1000), 'open', now());
+    });
+    return shapeOrder(getOrder(o.id), user);
+  });
+  add('POST', '/orders/:id/review', 'customer', ({ user, params, body }) => {
+    const o = getOrder(params.id);
+    if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    if (o.status !== 'paid_out') throw new HttpError(409, 'Отзыв доступен после завершения');
+    const stars = body.stars;
+    if (!Number.isInteger(stars) || stars < 1 || stars > 5) throw bad('Оценка от 1 до 5');
+    tx(() => {
+      const r = run('INSERT OR IGNORE INTO reviews(id, order_id, author_id, target_id, stars, text, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, user.id, o.contractor_id, stars, String(body.text || '').slice(0, 500), now());
+      if (r.changes === 1) run('UPDATE contractors SET rating = (rating * rating_count + ?) / (rating_count + 1), rating_count = rating_count + 1 WHERE user_id = ?', stars, o.contractor_id);
+    });
+    return { ok: true };
+  });
+
+  // ---------- оплата (ДЕМО) и вебхук ----------
+  add('GET', '/pay/:id', null, ({ params }) => {
+    if (!cfg.mockPayments) throw new HttpError(404, 'Не найдено');
+    const p = one('SELECT * FROM payments WHERE id = ?', params.id);
+    if (!p) throw new HttpError(404, 'Не найдено');
+    const rub = (p.amount / 100).toFixed(2).replace('.', ',');
+    const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Оплата</title>
+<style>body{font-family:system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 20px;text-align:center}button{font-size:18px;padding:14px 28px;border:0;border-radius:12px;background:#2e7d32;color:#fff}.tag{color:#b26a00;font-size:13px}</style></head><body>
+<p class="tag">ДЕМО-ОПЛАТА (тестовый режим, деньги не списываются)</p><h2>К оплате: ${rub} ₽</h2>
+<p>Деньги удерживаются до подтверждения выполнения.</p>
+<button id="b">${p.status === 'pending' ? 'Оплатить' : 'Уже оплачено'}</button><p id="m"></p>
+<script>document.getElementById('b').onclick=async()=>{const r=await fetch('/pay/${p.id}/confirm',{method:'POST'});document.getElementById('m').textContent=r.ok?'Оплачено. Вернитесь в приложение.':'Ошибка оплаты';};</script></body></html>`;
+    return { raw: true, type: 'text/html; charset=utf-8', body: html };
+  });
+  add('POST', '/pay/:id/confirm', null, ({ params }) => {
+    if (!cfg.mockPayments) throw new HttpError(404, 'Не найдено');
+    markPaid(params.id);
+    return { ok: true };
+  });
+  // Заготовка под реального провайдера: он дергает этот URL при успешной оплате.
+  add('POST', '/webhooks/payments', null, ({ req, body }) => {
+    if (!cfg.webhookSecret) throw new HttpError(404, 'Не найдено');
+    if (!safeEq(req.headers['x-webhook-secret'] || '', cfg.webhookSecret)) throw new HttpError(403, 'Нет доступа');
+    if (body.status === 'succeeded') markPaid(String(body.payment_id));
+    return { ok: true };
+  });
+
+  // ---------- админ ----------
+  add('GET', '/admin/contractors', 'admin', ({ url }) => {
+    const only = url.searchParams.get('verified') === '0';
+    return all(`SELECT u.id, u.phone, u.name, c.legal_type, c.inn, c.waste_license, c.verified, c.rating, c.penalty FROM users u JOIN contractors c ON c.user_id = u.id ${only ? 'WHERE c.verified = 0' : ''} ORDER BY u.created_at DESC`);
+  });
+  add('POST', '/admin/contractors/:id/verify', 'admin', ({ params, body }) => {
+    const p = profileOf(params.id);
+    if (!p) throw new HttpError(404, 'Исполнитель не найден');
+    const v = body.verified === false ? 0 : 1;
+    if (v && (!p.legal_type || !p.inn)) throw bad('У исполнителя не заполнены тип и ИНН');
+    // TODO для самозанятых (npd): проверить статус НПД по ИНН через сервис ФНС перед подтверждением.
+    run('UPDATE contractors SET verified = ? WHERE user_id = ?', v, params.id);
+    return { ok: true };
+  });
+  add('GET', '/admin/disputes', 'admin', () => all("SELECT * FROM disputes WHERE status = 'open' ORDER BY created_at"));
+  add('POST', '/admin/disputes/:id/resolve', 'admin', ({ params, body }) => {
+    const d = one('SELECT * FROM disputes WHERE id = ?', params.id);
+    if (!d || d.status !== 'open') throw new HttpError(404, 'Спор не найден');
+    if (!['payout', 'refund'].includes(body.resolution)) throw bad('resolution: payout или refund');
+    const o = getOrder(d.order_id);
+    tx(() => {
+      if (body.resolution === 'payout') settle(o.id, null);
+      else { transition(o.id, 'disputed', 'refunded', null); refund(o.id, o.price); }
+      run("UPDATE disputes SET status = 'resolved', resolution = ? WHERE id = ?", body.resolution, d.id);
+    });
+    return { ok: true };
+  });
+
+  // ---------- фоновые задачи ----------
+  function tick() {
+    const t = now();
+    // авто-подтверждение, если заказчик молчит
+    for (const o of all("SELECT id FROM orders WHERE status = 'done' AND done_at < ?", t - cfg.autoConfirmHours * 3600)) {
+      try { settle(o.id, null); } catch (e) { console.error('auto-confirm', e.message); }
+    }
+    // неоплаченные заявки живут 30 минут
+    for (const o of all("SELECT id FROM orders WHERE status = 'awaiting_payment' AND created_at < ?", t - 1800)) {
+      try { tx(() => { transition(o.id, 'awaiting_payment', 'cancelled', null); run("UPDATE payments SET status='cancelled' WHERE order_id=? AND status='pending'", o.id); }); } catch (e) { console.error('expire-unpaid', e.message); }
+    }
+    // никто не принял, а время уже прошло более чем на 2 часа — возврат денег
+    for (const o of all("SELECT id, price FROM orders WHERE status = 'open' AND scheduled_at < ?", t - 7200)) {
+      try { tx(() => { transition(o.id, 'open', 'expired', null); refund(o.id, o.price); }); } catch (e) { console.error('expire-open', e.message); }
+    }
+  }
+  let timer = null;
+  if (!cfg.noTimer) { timer = setInterval(tick, 60000); timer.unref(); }
+
+  server.listen(cfg.port);
+  return {
+    server, cfg, tick, db,
+    close: () => new Promise((resolve) => { if (timer) clearInterval(timer); server.close(() => { db.close(); resolve(); }); }),
+  };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const app = start();
+  console.log(`Мусор СПб: API слушает порт ${app.cfg.port}`);
+  if (app.cfg.devCode) console.warn('ВНИМАНИЕ: включён DEV_CODE — SMS не отправляются. Не используйте в бою.');
+  if (app.cfg.mockPayments) console.warn('ВНИМАНИЕ: включена ДЕМО-оплата (MOCK_PAYMENTS=1). Реальные деньги не принимаются.');
+}
