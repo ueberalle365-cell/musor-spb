@@ -1,0 +1,57 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths: ['app/**', '.github/workflows/build-apk.yml']
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверка адреса сервера
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          if [ -z "$API_URL" ]; then
+            echo "::error::Не задана переменная API_URL (Settings → Secrets and variables → Actions → Variables). Пример: https://api.example.ru"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Создать Android-каркас и подставить наш код
+        run: |
+          flutter create --platforms=android --org ru.musorspb --project-name musor_spb build_app
+          rm -rf build_app/lib build_app/test
+          cp -r app/lib build_app/lib
+          cp app/pubspec.yaml build_app/pubspec.yaml
+          M=build_app/android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application android:usesCleartextTraffic="true"#' "$M"
+          sed -i 's#android:label="musor_spb"#android:label="Мусор СПб"#' "$M"
+          grep -n "INTERNET\|usesCleartextTraffic\|android:label" "$M"
+
+      - name: Сборка APK
+        working-directory: build_app
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          flutter pub get
+          flutter build apk --release --dart-define=API_URL="$API_URL"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musor-spb-apk
+          path: build_app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
