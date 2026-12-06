@@ -33,13 +33,13 @@ jobs:
 
       - name: Создать Android-каркас и подставить наш код
         run: |
-          flutter create --platforms=android --org ru.musorspb --project-name musor_spb build_app
+          flutter create --platforms=android --org ru.trashout --project-name trashout build_app
           rm -rf build_app/lib build_app/test
           cp -r app/lib build_app/lib
           cp app/pubspec.yaml build_app/pubspec.yaml
           M=build_app/android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application android:usesCleartextTraffic="true"#' "$M"
-          sed -i 's#android:label="musor_spb"#android:label="Мусор СПб"#' "$M"
+          sed -i 's#android:label="trashout"#android:label="TrashOut"#' "$M"
           grep -n "INTERNET\|usesCleartextTraffic\|android:label" "$M"
 
       - name: Сборка APK
@@ -62,6 +62,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: musor-spb-apk
+          name: trashout-apk
           path: build_app/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
