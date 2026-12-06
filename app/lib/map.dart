@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+import 'api.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
 import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -11,6 +14,26 @@ export 'package:latlong2/latlong.dart' show LatLng;
 /// замените на коммерческий тайл-сервер (MapTiler, Яндекс, 2ГИС и т. п.).
 const String kTileUrl = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const String kUserAgent = 'ru.trashout.trashout';
+
+
+/// Получает читаемый адрес по выбранной координате (OpenStreetMap Nominatim).
+Future<String?> reverseAddress(LatLng point) async {
+  try {
+    final uri = Uri.https('nominatim.openstreetmap.org', '/reverse', {
+      'format': 'jsonv2', 'lat': point.latitude.toString(), 'lon': point.longitude.toString(), 'zoom': '18', 'addressdetails': '1'
+    });
+    final r = await http.get(uri, headers: {'User-Agent': 'TrashOut/1.0 (address lookup)'}).timeout(const Duration(seconds: 10));
+    if (r.statusCode != 200) return null;
+    final d = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+    final address = d['address'] as Map<String, dynamic>?;
+    if (address == null) return null;
+    final road = address['road'] ?? address['pedestrian'] ?? address['residential'] ?? address['footway'];
+    final house = address['house_number'];
+    final city = address['city'] ?? address['town'] ?? address['village'] ?? address['suburb'];
+    final parts = [if (road != null) road, if (house != null) 'д. $house', if (city != null) city].map((e) => e.toString()).toList();
+    return parts.isEmpty ? (d['display_name'] as String?) : parts.join(', ');
+  } catch (_) { return null; }
+}
 
 double? _num(dynamic v) => v is num ? v.toDouble() : null;
 
@@ -75,7 +98,9 @@ class MapPreview extends StatelessWidget {
   Widget build(BuildContext context) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
-      child: SizedBox(
+      child: GestureDetector(
+        onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => PickPointScreen(initialCenter: point, initialPoint: point))),
+        child: SizedBox(
         height: height,
         child: FlutterMap(
           options: MapOptions(
@@ -103,6 +128,7 @@ class MapPreview extends StatelessWidget {
             _attribution(),
           ],
         ),
+      ),
       ),
     );
   }
@@ -178,6 +204,8 @@ class _PickPointScreenState extends State<PickPointScreen> {
               _attribution(),
             ],
           ),
+          if (!Api.instance.isOnline)
+            const Positioned(left: 12, right: 12, top: 12, child: Card(child: Padding(padding: EdgeInsets.all(10), child: Text('Нет интернета: карта может отображаться без подложки. Выберите точку приблизительно и укажите адрес вручную; сервер проверит его после подключения.', textAlign: TextAlign.center)))),
           Positioned(
             left: 16,
             right: 16,

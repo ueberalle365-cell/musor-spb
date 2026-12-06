@@ -67,7 +67,7 @@ class _LoginScreenState extends State<LoginScreen> {
           padding: const EdgeInsets.all(24),
           children: [
             const SizedBox(height: 32),
-            const Icon(Icons.recycling, size: 64, color: Color(0xFF2E7D32)),
+            const TrashOutLogo(size: 76),
             const SizedBox(height: 12),
             const Text('TrashOut',
                 textAlign: TextAlign.center, style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700)),
@@ -75,6 +75,7 @@ class _LoginScreenState extends State<LoginScreen> {
             const Text('Вынос мусора в Санкт-Петербурге',
                 textAlign: TextAlign.center),
             const SizedBox(height: 32),
+            if (!Api.instance.isOnline) const Padding(padding: EdgeInsets.only(bottom: 14), child: Text('Нет подключения к интернету. Для входа нужен интернет; ранее авторизованный аккаунт откроется в офлайн-режиме.', textAlign: TextAlign.center, style: TextStyle(color: Colors.deepOrange))),
             TextField(
               controller: _phone,
               keyboardType: TextInputType.phone,

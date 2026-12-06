@@ -34,8 +34,6 @@ class Root extends StatefulWidget {
 }
 
 class _RootState extends State<Root> {
-  bool _loading = true;
-  String? _error;
 
   @override
   void initState() {
@@ -44,23 +42,15 @@ class _RootState extends State<Root> {
   }
 
   Future<void> _boot() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
     try {
       await Api.instance.loadConfig();
-      if (Api.instance.token != null) {
-        await Api.instance.refreshMe();
+      if (Api.instance.token != null && Api.instance.isOnline) {
+        try { await Api.instance.refreshMe(); } on ApiException { /* use cached profile offline */ }
       }
-    } on ApiException catch (e) {
-      if (Api.instance.config == null) {
-        _error = e.message;
-      }
+    } on ApiException {
+      // Offline startup is supported: use cached config and profile where available.
     }
-    if (mounted) {
-      setState(() => _loading = false);
-    }
+    if (mounted) setState(() {});
   }
 
   void _refresh() {
@@ -71,12 +61,6 @@ class _RootState extends State<Root> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-    if (_error != null) {
-      return Scaffold(body: ErrorView(message: _error!, onRetry: _boot));
-    }
     final api = Api.instance;
     if (api.token == null || api.user == null) {
       return LoginScreen(onDone: _refresh);

@@ -60,11 +60,11 @@ CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS codes (phone TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS contractors (user_id TEXT PRIMARY KEY, legal_type TEXT, inn TEXT, waste_license TEXT, verified INTEGER NOT NULL DEFAULT 0, rating REAL NOT NULL DEFAULT 0, rating_count INTEGER NOT NULL DEFAULT 0, penalty INTEGER NOT NULL DEFAULT 0, home_district TEXT);
 CREATE TABLE IF NOT EXISTS orders (
-  id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, contractor_id TEXT, status TEXT NOT NULL,
+  id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, contractor_id TEXT, client_ref TEXT, status TEXT NOT NULL,
   waste_type TEXT NOT NULL, volume TEXT NOT NULL, floor INTEGER NOT NULL, elevator INTEGER NOT NULL,
   district TEXT NOT NULL, address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
   scheduled_at INTEGER NOT NULL, comment TEXT, price INTEGER NOT NULL, commission INTEGER NOT NULL,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER);
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, hidden_customer INTEGER NOT NULL DEFAULT 0, hidden_contractor INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS orders_contractor ON orders(contractor_id);
@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, order_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS payouts (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, contractor_id TEXT NOT NULL, amount INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, author_id TEXT NOT NULL, target_id TEXT NOT NULL, stars INTEGER NOT NULL, text TEXT, created_at INTEGER NOT NULL, UNIQUE(order_id, author_id));
 CREATE TABLE IF NOT EXISTS disputes (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, opened_by TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, resolution TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS order_messages (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, sender_id TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS order_messages_order ON order_messages(order_id, created_at);
+CREATE TABLE IF NOT EXISTS order_offers (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, contractor_id TEXT NOT NULL, price INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS order_offers_order ON order_offers(order_id, created_at);
 `;
 
 class HttpError extends Error {
@@ -100,6 +104,23 @@ function haversineKm(aLat, aLng, bLat, bLng) {
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(aLat)) * Math.cos(r(bLat)) * Math.sin(dLng / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(h));
 }
+
+async function verifyRealAddress(address, lat, lng) {
+  const q = new URLSearchParams({
+    format: 'jsonv2', limit: '1', countrycodes: 'ru', bounded: '1',
+    viewbox: '29.55,60.25,30.85,59.6', q: `${address}, Санкт-Петербург`, addressdetails: '1',
+  });
+  let response;
+  try { response = await fetch(`https://nominatim.openstreetmap.org/search?${q}`, { headers: { 'User-Agent': 'TrashOut/1.0 (address validation)' }, signal: AbortSignal.timeout(8000) }); }
+  catch { throw new HttpError(503, 'Не удалось проверить адрес. Проверьте подключение и повторите попытку'); }
+  if (!response.ok) throw new HttpError(503, 'Сервис проверки адресов временно недоступен');
+  const results = await response.json();
+  const match = Array.isArray(results) ? results[0] : null;
+  if (!match || !match.address?.house_number) throw bad('Адрес не найден. Выберите точку у существующего здания на карте');
+  const distance = haversineKm(lat, lng, Number(match.lat), Number(match.lon));
+  if (!Number.isFinite(distance) || distance > 0.8) throw bad('Адрес не соответствует выбранной точке на карте');
+  return true;
+}
 export function calcPrice(type, volume, floor, elevator) {
   const base = TARIFF[type]?.[volume];
   if (base == null) throw bad('Неверный тип или объём');
@@ -122,12 +143,17 @@ export function start(opts = {}) {
     mockPayments: (opts.mockPayments ?? env.MOCK_PAYMENTS ?? '1') === '1',
     webhookSecret: opts.webhookSecret ?? env.WEBHOOK_SECRET ?? '',
     noTimer: opts.noTimer ?? false,
+    validateAddresses: opts.validateAddresses ?? (opts.noTimer ? false : (env.VALIDATE_ADDRESSES ?? '1') === '1'),
   };
   const uploadsDir = path.join(cfg.dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
   const db = new DatabaseSync(path.join(cfg.dataDir, 'app.db'));
   db.exec('PRAGMA journal_mode=WAL;');
   db.exec(SCHEMA);
+  try { db.exec('ALTER TABLE orders ADD COLUMN hidden_customer INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE orders ADD COLUMN hidden_contractor INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE orders ADD COLUMN client_ref TEXT'); } catch {}
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS orders_client_ref ON orders(customer_id, client_ref) WHERE client_ref IS NOT NULL');
 
   const server = http.createServer((req, res) => { handle(req, res); });
   const baseUrl = () => cfg.publicUrl || `http://localhost:${server.address().port}`;
@@ -239,7 +265,7 @@ export function start(opts = {}) {
       const o = getOrder(p.order_id);
       if (o.status !== 'awaiting_payment') throw new HttpError(409, 'Заявка уже закрыта');
       run("UPDATE payments SET status='succeeded' WHERE id=?", paymentId);
-      transition(o.id, 'awaiting_payment', 'open', null);
+      transition(o.id, 'awaiting_payment', o.contractor_id ? 'accepted' : 'open', null);
     });
   }
   function refund(orderId, amount) {
@@ -408,7 +434,7 @@ export function start(opts = {}) {
   });
 
   // ---------- заявки ----------
-  add('POST', '/orders', 'customer', ({ user, body }) => {
+  add('POST', '/orders', 'customer', async ({ user, body }) => {
     if (!cfg.mockPayments) throw new HttpError(503, 'Платёжный провайдер не подключён');
     const type = body.waste_type, volume = body.volume;
     if (!cfg.enabledTypes.includes(type)) throw bad('Этот тип заявок пока недоступен');
@@ -416,25 +442,30 @@ export function start(opts = {}) {
     const d = districtOf(body.district);
     if (!d) throw bad('Выберите район');
     const address = String(body.address || '').trim();
-    if (address.length < 5 || address.length > 200) throw bad('Укажите адрес (улица, дом, квартира)');
+    if (address.length < 5 || address.length > 200 || !/[А-Яа-яЁёA-Za-z]/.test(address) || !/\d/.test(address)) throw bad('Укажите существующий адрес с улицей и номером дома, выбрав точку на карте');
     const floor = Number.isInteger(body.floor) ? body.floor : 1;
     if (floor < 1 || floor > 40) throw bad('Неверный этаж');
     const elevator = !!body.elevator;
     const scheduled = Number(body.scheduled_at);
     if (!Number.isFinite(scheduled) || scheduled < now() - 60) throw bad('Выберите время в будущем');
     const photos = Array.isArray(body.photos) ? body.photos : [];
-    if (photos.length < 1 || photos.length > 5) throw bad('Добавьте от 1 до 5 фото «до»');
+    if (photos.length > 5) throw bad('Не больше 5 фото');
     let lat = d.lat, lng = d.lng;
     if (body.lat != null || body.lng != null) {
       lat = Number(body.lat); lng = Number(body.lng);
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw bad('Неверная точка на карте');
       if (!inCity(lat, lng)) throw bad('Точка должна быть в пределах Санкт-Петербурга');
     }
-    const price = calcPrice(type, volume, floor, elevator);
+    if (cfg.validateAddresses) await verifyRealAddress(address, lat, lng);
+    const priceRub = body.price == null ? Math.round(calcPrice(type, volume, floor, elevator) / 100) : Number(body.price);
+    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 1000000) throw bad('Цена должна быть от 90 до 1 000 000 рублей');
+    const price = priceRub * 100;
+    const clientRef = String(body.client_ref || '').trim().slice(0, 100);
+    if (clientRef) { const existing = one('SELECT * FROM orders WHERE customer_id=? AND client_ref=?', user.id, clientRef); if (existing) return shapeOrder(existing, user); }
     const id = uid(), payId = uid(), t = now();
     tx(() => {
-      run('INSERT INTO orders(id, customer_id, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        id, user.id, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, lat, lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
+      run('INSERT INTO orders(id, customer_id, client_ref, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        id, user.id, clientRef || null, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, lat, lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
       run('INSERT INTO payments(id, order_id, status, amount, provider, created_at) VALUES (?,?,?,?,?,?)', payId, id, 'pending', price, 'mock', t);
       logEvent(id, user.id, null, 'awaiting_payment');
       photos.forEach((p) => savePhoto(id, 'before', p));
@@ -443,13 +474,13 @@ export function start(opts = {}) {
   });
   add('GET', '/orders/mine', 'any', ({ user }) => {
     const col = user.role === 'customer' ? 'customer_id' : 'contractor_id';
-    return all(`SELECT * FROM orders WHERE ${col} = ? ORDER BY created_at DESC LIMIT 100`, user.id).map((o) => shapeOrder(o, user));
+    return all(`SELECT * FROM orders WHERE ${col} = ? AND ${user.role === 'customer' ? 'hidden_customer' : 'hidden_contractor'} = 0 ORDER BY created_at DESC LIMIT 100`, user.id).map((o) => shapeOrder(o, user));
   });
   add('GET', '/orders/nearby', 'contractor', ({ user, url }) => {
     const prof = profileOf(user.id);
     const d = districtOf(url.searchParams.get('district') || prof?.home_district || 'tsentralny') || districtOf('tsentralny');
     const maxKm = Math.min(Number(url.searchParams.get('max_km')) || 60, 200);
-    return all("SELECT * FROM orders WHERE status = 'open' AND contractor_id IS NULL AND customer_id != ?", user.id)
+    return all("SELECT * FROM orders WHERE status IN ('open','awaiting_payment') AND contractor_id IS NULL AND customer_id != ?", user.id)
       .filter((o) => contractorCanTake(user.id, o.waste_type))
       .map((o) => ({ o, km: haversineKm(d.lat, d.lng, o.lat, o.lng) }))
       .filter((x) => x.km <= maxKm)
@@ -458,10 +489,64 @@ export function start(opts = {}) {
   });
   add('GET', '/orders/:id', 'any', ({ user, params }) => {
     const o = getOrder(params.id);
-    const ok = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id || (o.status === 'open' && !o.contractor_id && o.customer_id !== user.id));
+    const ok = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id || (['open', 'awaiting_payment'].includes(o.status) && !o.contractor_id && o.customer_id !== user.id));
     if (!ok) throw new HttpError(404, 'Заявка не найдена');
     return shapeOrder(o, user);
   });
+  add('DELETE', '/orders/:id', 'any', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o) throw new HttpError(404, 'Заявка не найдена');
+    const mine = user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id;
+    if (!mine) throw new HttpError(404, 'Заявка не найдена');
+    if (!['paid_out', 'cancelled', 'expired', 'refunded'].includes(o.status)) throw new HttpError(409, 'Удалять можно только завершённые заявки из истории');
+    run(user.role === 'customer' ? 'UPDATE orders SET hidden_customer = 1 WHERE id = ?' : 'UPDATE orders SET hidden_contractor = 1 WHERE id = ?', o.id);
+    return { ok: true };
+  });
+  add('POST', '/orders/:id/offer', 'contractor', ({ user, params, body }) => {
+    const o = getOrder(params.id);
+    if (!o || o.status !== 'awaiting_payment' || o.customer_id === user.id) throw new HttpError(404, 'Заявка недоступна для предложения цены');
+    const prof = profileOf(user.id);
+    if (!prof?.verified || prof.penalty >= 5 || !contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Ваш профиль пока не может принимать эту заявку');
+    const priceRub = Number(body.price);
+    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 1000000) throw bad('Предложение должно быть от 90 до 1 000 000 рублей');
+    const id = uid();
+    run("INSERT INTO order_offers(id, order_id, contractor_id, price, status, created_at) VALUES (?,?,?,?, 'pending', ?)", id, o.id, user.id, priceRub * 100, now());
+    return { id, price: priceRub * 100, status: 'pending' };
+  });
+  add('GET', '/orders/:id/offers', 'any', ({ user, params }) => {
+    const o = getOrder(params.id);
+    if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    return all("SELECT f.id, f.price, f.status, f.created_at, u.name AS contractor_name FROM order_offers f JOIN users u ON u.id=f.contractor_id WHERE f.order_id=? ORDER BY f.created_at DESC", o.id);
+  });
+  add('POST', '/orders/:id/offer/:offerId/accept', 'customer', ({ user, params }) => {
+    const o = getOrder(params.id);
+    const offer = one("SELECT * FROM order_offers WHERE id=? AND order_id=? AND status='pending'", params.offerId, params.id);
+    if (!o || o.customer_id !== user.id || o.status !== 'awaiting_payment' || !offer) throw new HttpError(409, 'Предложение больше недоступно');
+    const active = one("SELECT COUNT(*) AS n FROM orders WHERE contractor_id = ? AND status IN ('accepted','en_route','arrived')", offer.contractor_id).n;
+    if (active >= 3) throw new HttpError(409, 'У исполнителя уже 3 активные заявки');
+    tx(() => {
+      const fresh = getOrder(o.id);
+      const freshOffer = one("SELECT id FROM order_offers WHERE id=? AND order_id=? AND status='pending'", offer.id, o.id);
+      if (!fresh || fresh.status !== 'awaiting_payment' || fresh.contractor_id || !freshOffer) throw new HttpError(409, 'Другое предложение уже принято');
+      run("UPDATE order_offers SET status='rejected' WHERE order_id=? AND status='pending'", o.id);
+      run("UPDATE order_offers SET status='accepted' WHERE id=?", offer.id);
+      run("UPDATE orders SET contractor_id=?, price=?, commission=?, updated_at=? WHERE id=? AND status='awaiting_payment' AND contractor_id IS NULL", offer.contractor_id, offer.price, takeCommission(offer.price), now(), o.id);
+      run("UPDATE payments SET amount=? WHERE order_id=? AND status='pending'", offer.price, o.id);
+    });
+    return shapeOrder(getOrder(o.id), user);
+  });
+  function orderParticipant(o, user) { return o && (o.customer_id === user.id || o.contractor_id === user.id); }
+  add('GET', '/orders/:id/messages', 'any', ({ user, params }) => {
+    const o = getOrder(params.id); if (!orderParticipant(o, user)) throw new HttpError(404, 'Чат недоступен');
+    return all('SELECT m.id, m.sender_id, m.text, m.created_at, u.name AS sender_name FROM order_messages m JOIN users u ON u.id=m.sender_id WHERE m.order_id=? ORDER BY m.created_at LIMIT 300', o.id);
+  });
+  add('POST', '/orders/:id/messages', 'any', ({ user, params, body }) => {
+    const o = getOrder(params.id); if (!orderParticipant(o, user)) throw new HttpError(404, 'Чат недоступен');
+    const text = String(body.text || '').trim(); if (!text || text.length > 2000) throw bad('Сообщение должно содержать от 1 до 2000 символов');
+    run('INSERT INTO order_messages(id, order_id, sender_id, text, created_at) VALUES (?,?,?,?,?)', uid(), o.id, user.id, text, now());
+    return { ok: true };
+  });
+
   add('POST', '/orders/:id/accept', 'contractor', ({ user, params }) => {
     const o = getOrder(params.id);
     if (!o) throw new HttpError(404, 'Заявка не найдена');
@@ -482,7 +567,6 @@ export function start(opts = {}) {
     const to = body.status;
     if (!NEXT[to]) throw bad('Неверный статус');
     if (o.status !== NEXT[to]) throw new HttpError(409, 'Этот шаг сейчас недоступен. Обновите экран');
-    if (to === 'done' && one("SELECT COUNT(*) AS n FROM photos WHERE order_id = ? AND kind = 'after'", o.id).n < 1) throw bad('Сначала добавьте фото «после»');
     tx(() => transition(o.id, NEXT[to], to, user.id, to === 'done' ? { done_at: now() } : {}));
     return shapeOrder(getOrder(o.id), user);
   });

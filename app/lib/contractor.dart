@@ -97,7 +97,7 @@ class _OrdersTabState extends State<_OrdersTab> {
     final home = (Api.instance.user?['profile'] as Map<String, dynamic>?)?['home_district'] as String?;
     _district = (home == null || home.isEmpty) ? 'tsentralny' : home;
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 20), (_) => _load());
+    _timer = Timer.periodic(const Duration(seconds: 20), (_) async { await Api.instance.syncPendingDeletes(); await _load(); });
   }
 
   @override
@@ -136,6 +136,7 @@ class _OrdersTabState extends State<_OrdersTab> {
         .toList();
     return Column(
       children: [
+        if (!Api.instance.isOnline) Container(width: double.infinity, padding: const EdgeInsets.all(8), color: Colors.orange.shade100, child: const Text('Нет подключения к интернету', textAlign: TextAlign.center)),
         if (!verified)
           Container(
             width: double.infinity,
@@ -213,7 +214,7 @@ class _OrdersTabState extends State<_OrdersTab> {
           : ListView.builder(
               padding: const EdgeInsets.all(12),
               itemCount: list.length,
-              itemBuilder: (_, i) => OrderCard(order: list[i], onTap: () => _open(list[i]['id'] as String)),
+              itemBuilder: (_, i) => OrderCard(order: list[i], onTap: () => _open(list[i]['id'] as String), onDelete: (!widget.feed && ['paid_out','cancelled','expired','refunded'].contains(list[i]['status'])) ? () async { final id = list[i]['id'] as String; if (await askConfirm(context, 'Удалить из истории?', 'Заявка будет скрыта из вашей истории.')) { try { await Api.instance.deleteOrder(id); await _load(); } on ApiException catch (e) { if (mounted) toast(context, e.message); } } } : null),
             ),
     );
   }

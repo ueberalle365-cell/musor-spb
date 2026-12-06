@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'chat.dart';
 import 'map.dart';
 import 'ui.dart';
 
@@ -126,6 +127,37 @@ class _OrderScreenState extends State<OrderScreen> {
         toast(context, 'Не удалось получить фото');
       }
     }
+  }
+
+  Future<void> _makeOffer() async {
+    final c = TextEditingController(text: '90');
+    final price = await showDialog<int>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Предложить свою цену'),
+      content: TextField(controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Цена, рублей (от 90)')),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')), FilledButton(onPressed: () { final v = int.tryParse(c.text); if (v != null && v >= 90) Navigator.pop(ctx, v); }, child: const Text('Отправить'))],
+    ));
+    if (price != null) await _run(() => Api.instance.offerPrice(widget.orderId, price));
+  }
+
+  Future<void> _showOffers() async {
+    try {
+      final offers = await Api.instance.offers(widget.orderId);
+      if (!mounted) return;
+      if (offers.isEmpty) { toast(context, 'Предложений пока нет'); return; }
+      final selected = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Предложения исполнителей')), ...offers.map((o) => ListTile(title: Text('${o['contractor_name']} — ${rub(o['price'] as num)}'), subtitle: Text(o['status'] as String), trailing: o['status'] == 'pending' ? const Icon(Icons.check_circle_outline) : null, onTap: o['status'] == 'pending' ? () => Navigator.pop(ctx, o['id'] as String) : null))])));
+      if (selected != null) await _run(() => Api.instance.acceptOffer(widget.orderId, selected));
+    } on ApiException catch (e) { if (mounted) toast(context, e.message); }
+  }
+
+  Future<void> _openPhoto(String url) async {
+    await showDialog<void>(context: context, builder: (ctx) => Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 76),
+      child: SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Align(alignment: Alignment.centerRight, child: IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close))),
+        Flexible(child: ConstrainedBox(constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height - 190), child: InteractiveViewer(child: Image.network(url, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, size: 60))))),
+        const SizedBox(height: 10),
+      ])),
+    ));
   }
 
   Future<void> _act(String a) async {
@@ -253,6 +285,12 @@ class _OrderScreenState extends State<OrderScreen> {
           _row('Заказчик', '${o['customer_name'] ?? ''} ${o['customer_phone']}'),
         if (contractor != null)
           _row('Исполнитель', '${contractor['name']} +${contractor['phone']}  ★ ${(contractor['rating'] as num).toStringAsFixed(1)}'),
+        if (status == 'awaiting_payment' && isContractor)
+          OutlinedButton.icon(onPressed: _busy ? null : _makeOffer, icon: const Icon(Icons.price_change), label: const Text('Предложить свою цену')),
+        if (status == 'awaiting_payment' && !isContractor)
+          OutlinedButton.icon(onPressed: _showOffers, icon: const Icon(Icons.handshake_outlined), label: const Text('Посмотреть предложения')),
+        if ((contractor != null || (isContractor && exact != null)) && !['offline_pending'].contains(status))
+          FilledButton.tonalIcon(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId))), icon: const Icon(Icons.chat_bubble_outline), label: const Text('Чат по заявке')),
         if (exact != null || approx != null) ...[
           const SizedBox(height: 12),
           MapPreview(point: exact ?? approx!, approximate: exact == null),
@@ -283,16 +321,11 @@ class _OrderScreenState extends State<OrderScreen> {
               separatorBuilder: (_, __) => const SizedBox(width: 8),
               itemBuilder: (_, i) => Column(
                 children: [
-                  ClipRRect(
+                  GestureDetector(onTap: () => _openPhoto(photos[i]['url'] as String), child: ClipRRect(
                     borderRadius: BorderRadius.circular(8),
-                    child: Image.network(
-                      photos[i]['url'] as String,
-                      width: 96,
-                      height: 84,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => const SizedBox(width: 96, height: 84, child: Icon(Icons.broken_image)),
-                    ),
-                  ),
+                    child: Image.network(photos[i]['url'] as String, width: 96, height: 84, fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => const SizedBox(width: 96, height: 84, child: Icon(Icons.broken_image))),
+                  )),
                   Text(photos[i]['kind'] == 'before' ? 'до' : 'после', style: const TextStyle(fontSize: 12)),
                 ],
               ),

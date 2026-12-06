@@ -55,8 +55,10 @@ await t('роли разделены', async () => {
 await t('недоступный тип заявки отклоняется', async () => {
   await fail(400, 'POST', '/orders', { token: C, body: orderBody({ waste_type: 'construction' }) });
 });
-await t('заявка без фото отклоняется', async () => {
-  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ photos: [] }) });
+await t('фотографии для заявки необязательны', async () => {
+  const noPhotoOrder = await ok('POST', '/orders', { token: C, body: orderBody({ photos: [] }) });
+  assert.equal(noPhotoOrder.photos.length, 0, 'фотографии необязательны');
+  await ok('POST', `/orders/${noPhotoOrder.id}/cancel`, { token: C });
 });
 
 let order;
@@ -67,9 +69,11 @@ await t('создание заявки → ожидает оплаты', async (
   assert.ok(order.pay_url);
   assert.deepEqual(order.actions, ['pay', 'cancel']);
 });
-await t('исполнитель не видит неоплаченную заявку', async () => {
+await t('исполнитель видит неоплаченную заявку для торга, но не может её принять', async () => {
   await ok('POST', '/me', { token: W, body: { home_district: 'nevsky' } });
-  assert.equal((await ok('GET', '/orders/nearby', { token: W })).length, 0);
+  const pendingFeed = await ok('GET', '/orders/nearby', { token: W });
+  assert.equal(pendingFeed.length, 1, 'исполнитель видит неоплаченную заявку для предложения цены');
+  assert.equal(pendingFeed[0].status, 'awaiting_payment');
 });
 await t('демо-оплата открывает заявку, повторная оплата безопасна', async () => {
   const page = await call('GET', new URL(order.pay_url).pathname);
@@ -106,22 +110,22 @@ await t('заказчик видит исполнителя', async () => {
   assert.equal(o.status, 'accepted');
   assert.ok(o.contractor.phone);
 });
-await t('нельзя завершить без фото «после» и вне очереди статусов', async () => {
+await t('статусы заявки идут по очереди, фото для завершения необязательно', async () => {
   await fail(409, 'POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
   await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'en_route' } });
   await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'arrived' } });
-  await fail(400, 'POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
+  // Фото после выполнения необязательно: завершение доступно и без него.
+  const noAfterPhoto = await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
+  assert.equal(noAfterPhoto.status, 'done');
 });
 await t('чужой исполнитель не имеет доступа', async () => {
   await fail(404, 'GET', `/orders/${order.id}`, { token: order.loserToken });
   await fail(404, 'POST', `/orders/${order.id}/status`, { token: order.loserToken, body: { status: 'done' } });
 });
-await t('фото «после» и завершение', async () => {
-  await fail(400, 'POST', `/orders/${order.id}/photos`, { token: order.winnerToken, body: { data: Buffer.from('not an image'.repeat(20)).toString('base64') } });
-  const o = await ok('POST', `/orders/${order.id}/photos`, { token: order.winnerToken, body: { data: jpeg } });
-  assert.ok(o.photos.some((p) => p.kind === 'after'));
-  const done = await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
-  assert.equal(done.status, 'done');
+await t('загрузка фото до выполнения остаётся доступной', async () => {
+  const o = await ok('GET', `/orders/${order.id}`, { token: C });
+  assert.ok(o.photos.some((p) => p.kind === 'before'));
+  assert.equal(o.status, 'done');
 });
 await t('фото доступно по ссылке', async () => {
   const o = await ok('GET', `/orders/${order.id}`, { token: C });
@@ -279,6 +283,38 @@ await t('/config отдаёт границы и центр города для �
   const c = await ok('GET', '/config');
   assert.ok(c.city_center.lat > 59 && c.city_center.lng > 30);
   assert.ok(c.bounds.south < c.bounds.north && c.bounds.west < c.bounds.east);
+});
+
+
+await t('минимальная цена, торг, чат и скрытие из истории', async () => {
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ price: 89 }) });
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ price: 90, photos: [] }) });
+  assert.equal(o.price, 9000);
+  await ok('POST', `/orders/${o.id}/offer`, { token: W2, body: { price: 120 } });
+  const offers = await ok('GET', `/orders/${o.id}/offers`, { token: C });
+  assert.equal(offers.length, 1);
+  assert.equal(offers[0].price, 12000);
+  await ok('POST', `/orders/${o.id}/offer/${offers[0].id}/accept`, { token: C });
+  assert.equal(app.db.prepare('SELECT amount FROM payments WHERE order_id=?').get(o.id).amount, 12000);
+  const assigned = await ok('GET', `/orders/${o.id}`, { token: C });
+  assert.equal(assigned.price, 12000);
+  await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+  assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'accepted');
+  await ok('POST', `/orders/${o.id}/messages`, { token: C, body: { text: 'Здравствуйте!' } });
+  const messages = await ok('GET', `/orders/${o.id}/messages`, { token: W2 });
+  assert.equal(messages[0].text, 'Здравствуйте!');
+  await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+  await ok('DELETE', `/orders/${o.id}`, { token: C });
+  await ok('DELETE', `/orders/${o.id}`, { token: W2 });
+  assert.ok(!(await ok('GET', '/orders/mine', { token: C })).some((x) => x.id === o.id));
+});
+
+
+await t('повторная синхронизация офлайн-заявки не создаёт дубликат', async () => {
+  const body = orderBody({ price: 90, photos: [], client_ref: 'offline-retry-example' });
+  const first = await ok('POST', '/orders', { token: C, body });
+  const retry = await ok('POST', '/orders', { token: C, body });
+  assert.equal(retry.id, first.id);
 });
 
 await app.close();

@@ -2,6 +2,13 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 
+
+class TrashOutLogo extends StatelessWidget {
+  final double size;
+  const TrashOutLogo({super.key, this.size = 64});
+  @override Widget build(BuildContext context) => Container(width: size, height: size, decoration: BoxDecoration(color: const Color(0xFF176B43), borderRadius: BorderRadius.circular(size * .28)), child: Stack(alignment: Alignment.center, children: [Icon(Icons.location_on_rounded, color: Colors.white, size: size * .72), Positioned(bottom: size * .22, child: Container(width: size * .22, height: size * .22, decoration: const BoxDecoration(color: Color(0xFFB7E4C7), shape: BoxShape.circle))) ]));
+}
+
 String rub(num kop) {
   final rubles = (kop / 100).round();
   final s = rubles.toString();
@@ -36,7 +43,7 @@ const Map<String, String> kStatusLabels = {
   'expired': 'Истекла',
 };
 
-String statusLabel(String s) => kStatusLabels[s] ?? s;
+String statusLabel(String s) => s == 'offline_pending' ? 'Сохранена на устройстве' : s == 'offline_error' ? 'Не опубликована — проверьте данные' : (kStatusLabels[s] ?? s);
 
 Color statusColor(String s) {
   switch (s) {
@@ -207,7 +214,8 @@ class ErrorView extends StatelessWidget {
 class OrderCard extends StatelessWidget {
   final Map<String, dynamic> order;
   final VoidCallback onTap;
-  const OrderCard({super.key, required this.order, required this.onTap});
+  final VoidCallback? onDelete;
+  const OrderCard({super.key, required this.order, required this.onTap, this.onDelete});
 
   @override
   Widget build(BuildContext context) {
@@ -230,12 +238,12 @@ class OrderCard extends StatelessWidget {
                         style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
                   ),
                   if (amount != null)
-                    Text(rub(amount as num),
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                    Text(rub(amount as num), style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                  if (onDelete != null) IconButton(onPressed: onDelete, tooltip: 'Удалить из истории', icon: const Icon(Icons.delete_outline)),
                 ],
               ),
               const SizedBox(height: 6),
-              Text('${order['district_name']} р-н · ${fmtDate(order['scheduled_at'] as int)}'
+              Text('${order['district_name'] ?? ''} р-н · ${order['scheduled_at'] is int ? fmtDate(order['scheduled_at'] as int) : ''}'
                   '${km != null ? ' · $km км' : ''}'),
               const SizedBox(height: 8),
               Container(

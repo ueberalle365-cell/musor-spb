@@ -23,12 +23,13 @@ class _CustomerHomeState extends State<CustomerHome> {
   List<Map<String, dynamic>>? _orders;
   String? _error;
   Timer? _timer;
+  bool _online = true;
 
   @override
   void initState() {
     super.initState();
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 20), (_) => _load());
+    _timer = Timer.periodic(const Duration(seconds: 20), (_) async { await Api.instance.syncPendingOrders(); await Api.instance.syncPendingDeletes(); await _load(); if (mounted) setState(() => _online = Api.instance.isOnline); });
   }
 
   @override
@@ -44,6 +45,7 @@ class _CustomerHomeState extends State<CustomerHome> {
         setState(() {
           _orders = o;
           _error = null;
+          _online = Api.instance.isOnline;
         });
       }
     } on ApiException catch (e) {
@@ -54,7 +56,7 @@ class _CustomerHomeState extends State<CustomerHome> {
         widget.onChanged();
         return;
       }
-      setState(() => _error = e.message);
+      setState(() { _error = e.message; _online = false; });
     }
   }
 
@@ -91,7 +93,7 @@ class _CustomerHomeState extends State<CustomerHome> {
         icon: const Icon(Icons.add),
         label: const Text('Новая заявка'),
       ),
-      body: _body(),
+      body: Column(children: [if (!_online) const _OfflineBanner(), Expanded(child: _body())]),
     );
   }
 
@@ -117,10 +119,21 @@ class _CustomerHomeState extends State<CustomerHome> {
               itemBuilder: (_, i) => OrderCard(
                 order: list[i],
                 onTap: () => _openOrder(list[i]['id'] as String),
+                onDelete: (list[i]['offline'] == true || ['paid_out','cancelled','expired','refunded'].contains(list[i]['status'])) ? () async {
+                  final id = list[i]['id'] as String;
+                  if (await askConfirm(context, 'Удалить из истории?', 'Заявка будет скрыта из вашей истории.')) {
+                    try { await Api.instance.deleteOrder(id); await _load(); } on ApiException catch (e) { if (mounted) toast(context, e.message); }
+                  }
+                } : null,
               ),
             ),
     );
   }
+}
+
+class _OfflineBanner extends StatelessWidget {
+  const _OfflineBanner();
+  @override Widget build(BuildContext context) => Container(width: double.infinity, padding: const EdgeInsets.all(9), color: Colors.orange.shade100, child: const Text('Нет подключения к интернету. Черновики заявок сохраняются на устройстве.', textAlign: TextAlign.center));
 }
 
 class CreateOrderScreen extends StatefulWidget {
@@ -138,6 +151,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   final _address = TextEditingController();
   final _comment = TextEditingController();
   final _floor = TextEditingController(text: '1');
+  final _priceController = TextEditingController();
   bool _elevator = true;
   DateTime? _when;
   LatLng? _point;
@@ -148,9 +162,8 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   void initState() {
     super.initState();
     final types = (cfg['types'] as List<dynamic>);
-    if (types.isNotEmpty) {
-      _type = (types.first as Map<String, dynamic>)['id'] as String;
-    }
+    if (types.isNotEmpty) _type = (types.first as Map<String, dynamic>)['id'] as String;
+    _priceController.text = '${((_price ?? 9000) / 100).round()}';
   }
 
   @override
@@ -158,6 +171,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     _address.dispose();
     _comment.dispose();
     _floor.dispose();
+    _priceController.dispose();
     super.dispose();
   }
 
@@ -189,6 +203,9 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     );
     if (p != null && mounted) {
       setState(() => _point = p);
+      final address = await reverseAddress(p);
+      if (mounted && address != null && address.isNotEmpty) { _address.text = address; setState(() {}); }
+      else if (mounted) toast(context, 'Не удалось определить адрес. Уточните его вручную.');
     }
   }
 
@@ -231,13 +248,17 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     }
   }
 
+  Future<void> _previewPhoto(Uint8List bytes) async {
+    await showDialog<void>(context: context, builder: (ctx) => Dialog(insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 76), child: SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [Align(alignment: Alignment.centerRight, child: IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close))), Flexible(child: ConstrainedBox(constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height - 190), child: InteractiveViewer(child: Image.memory(bytes, fit: BoxFit.contain)))), const SizedBox(height: 10)]))));
+  }
+
   Future<void> _submit() async {
     if (_district == null) {
       toast(context, 'Выберите район');
       return;
     }
-    if (_address.text.trim().length < 5) {
-      toast(context, 'Укажите адрес');
+    if (_address.text.trim().length < 5 || !RegExp(r'[А-Яа-яЁёA-Za-z]').hasMatch(_address.text) || !RegExp(r'\d').hasMatch(_address.text)) {
+      toast(context, 'Выберите точку на карте: адрес будет определён автоматически');
       return;
     }
     if (_point == null) {
@@ -248,10 +269,8 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
       toast(context, 'Выберите дату и время');
       return;
     }
-    if (_photos.isEmpty) {
-      toast(context, 'Добавьте хотя бы одно фото мусора');
-      return;
-    }
+    final chosenPrice = int.tryParse(_priceController.text.trim());
+    if (chosenPrice == null || chosenPrice < 90) { toast(context, 'Стоимость должна быть не менее 90 рублей'); return; }
     setState(() => _busy = true);
     try {
       final o = await Api.instance.createOrder({
@@ -265,8 +284,10 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
         'elevator': _elevator,
         'scheduled_at': _when!.millisecondsSinceEpoch ~/ 1000,
         'comment': _comment.text.trim(),
+        'price': chosenPrice,
         'photos': _photos.map((b) => base64Encode(b)).toList(),
       });
+      if (o['offline'] == true) { if (mounted) { toast(context, 'Заявка сохранена. Она будет опубликована после подключения к интернету.'); Navigator.pop(context); } return; }
       final payUrl = o['pay_url'] as String?;
       if (payUrl != null) {
         await launchUrl(Uri.parse(payUrl), mode: LaunchMode.externalApplication);
@@ -296,6 +317,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (!Api.instance.isOnline) Container(width: double.infinity, padding: const EdgeInsets.all(10), margin: const EdgeInsets.only(bottom: 14), decoration: BoxDecoration(color: Colors.orange.shade100, borderRadius: BorderRadius.circular(10)), child: const Text('Нет подключения к интернету. Заявка сохранится на телефоне и будет опубликована после восстановления соединения. Адрес будет проверен при отправке.', textAlign: TextAlign.center)),
           PickerField(
             label: 'Что нужно сделать',
             value: _type,
@@ -319,8 +341,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
           const SizedBox(height: 14),
           TextField(
             controller: _address,
-            decoration: const InputDecoration(
-                labelText: 'Адрес', hintText: 'Улица, дом, подъезд, квартира', border: OutlineInputBorder()),
+            decoration: const InputDecoration(labelText: 'Адрес (автоматически с карты)', hintText: 'Сначала выберите точку на карте', border: OutlineInputBorder()),
           ),
           const SizedBox(height: 14),
           MapPickField(point: _point, onTap: _pickPoint),
@@ -362,7 +383,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
                 labelText: 'Комментарий', hintText: 'Домофон, куда выносить…', border: OutlineInputBorder()),
           ),
           const SizedBox(height: 14),
-          const Text('Фото мусора (обязательно)', style: TextStyle(fontWeight: FontWeight.w600)),
+          const Text('Фото мусора (необязательно)', style: TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -373,7 +394,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
                   children: [
                     ClipRRect(
                       borderRadius: BorderRadius.circular(8),
-                      child: Image.memory(_photos[i], width: 80, height: 80, fit: BoxFit.cover),
+                      child: GestureDetector(onTap: () => _previewPhoto(_photos[i]), child: Image.memory(_photos[i], width: 80, height: 80, fit: BoxFit.cover)),
                     ),
                     Positioned(
                       right: 0,
@@ -398,15 +419,13 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
             ],
           ),
           const SizedBox(height: 20),
-          if (price != null)
-            Text('Стоимость: ${rub(price)}',
-                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+          TextField(controller: _priceController, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Ваша цена (руб.)', helperText: 'Не менее 90 рублей', border: OutlineInputBorder())),
           const SizedBox(height: 4),
           const Text('Деньги удерживаются до подтверждения выполнения.', style: TextStyle(fontSize: 12)),
           const SizedBox(height: 12),
           FilledButton(
             onPressed: _busy ? null : _submit,
-            child: Text(_busy ? 'Создаём…' : 'Создать и оплатить'),
+            child: Text(_busy ? 'Создаём…' : 'Создать заявку'),
           ),
         ],
       ),
