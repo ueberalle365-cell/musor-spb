@@ -98,9 +98,9 @@ class Api {
     await _req('POST', '/auth/send', body: {'phone': phone});
   }
 
-  Future<void> verify(String phone, String code, String role, String name) async {
+  Future<void> verify(String phone, String code, String name) async {
     final d = (await _req('POST', '/auth/verify',
-        body: {'phone': phone, 'code': code, 'role': role, 'name': name})) as Map<String, dynamic>;
+        body: {'phone': phone, 'code': code, 'name': name})) as Map<String, dynamic>;
     token = d['token'] as String;
     user = d['user'] as Map<String, dynamic>;
     await _save();
@@ -108,6 +108,12 @@ class Api {
 
   Future<void> refreshMe() async {
     user = (await _req('GET', '/me')) as Map<String, dynamic>;
+    await _save();
+  }
+
+  /// Переключение режима: один аккаунт может быть и заказчиком, и исполнителем.
+  Future<void> switchRole(String role) async {
+    user = (await _req('POST', '/me/role', body: {'role': role})) as Map<String, dynamic>;
     await _save();
   }
 

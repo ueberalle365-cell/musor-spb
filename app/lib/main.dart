@@ -18,7 +18,7 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Мусор СПб',
+      title: 'TrashOut',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorSchemeSeed: const Color(0xFF2E7D32), useMaterial3: true),
       home: const Root(),
@@ -82,8 +82,8 @@ class _RootState extends State<Root> {
       return LoginScreen(onDone: _refresh);
     }
     if (api.isContractor) {
-      return ContractorHome(onLogout: _refresh);
+      return ContractorHome(onChanged: _refresh);
     }
-    return CustomerHome(onLogout: _refresh);
+    return CustomerHome(onChanged: _refresh);
   }
 }

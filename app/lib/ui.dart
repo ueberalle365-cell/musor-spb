@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'api.dart';
+
 String rub(num kop) {
   final rubles = (kop / 100).round();
   final s = rubles.toString();
@@ -121,6 +123,59 @@ class PickerField extends StatelessWidget {
               .toList(),
           onChanged: onChanged,
         ),
+      ),
+    );
+  }
+}
+
+/// Переключатель «Заказчик / Исполнитель» под заголовком экрана.
+class RoleSwitchBar extends StatefulWidget implements PreferredSizeWidget {
+  final VoidCallback onChanged;
+  const RoleSwitchBar({super.key, required this.onChanged});
+
+  @override
+  Size get preferredSize => const Size.fromHeight(56);
+
+  @override
+  State<RoleSwitchBar> createState() => _RoleSwitchBarState();
+}
+
+class _RoleSwitchBarState extends State<RoleSwitchBar> {
+  bool _busy = false;
+
+  Future<void> _switch(String role) async {
+    final current = Api.instance.isContractor ? 'contractor' : 'customer';
+    if (_busy || role == current) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await Api.instance.switchRole(role);
+      widget.onChanged();
+      return;
+    } on ApiException catch (e) {
+      if (mounted) {
+        toast(context, e.message);
+      }
+    }
+    if (mounted) {
+      setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final role = Api.instance.isContractor ? 'contractor' : 'customer';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: SegmentedButton<String>(
+        showSelectedIcon: false,
+        segments: const [
+          ButtonSegment(value: 'customer', label: Text('Заказчик'), icon: Icon(Icons.home_outlined)),
+          ButtonSegment(value: 'contractor', label: Text('Исполнитель'), icon: Icon(Icons.local_shipping_outlined)),
+        ],
+        selected: {role},
+        onSelectionChanged: (s) => _switch(s.first),
       ),
     );
   }

@@ -217,6 +217,70 @@ await t('/config отдаёт только включённые типы и ра
   assert.equal(c.districts.length, 18);
 });
 
+await t('точка на карте: проверка границ и приватность координат', async () => {
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ lat: 55.75, lng: 37.62 }) });
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ lat: 'abc', lng: 30.3 }) });
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ lat: 59.9343, lng: 30.3351 }) });
+  assert.equal(o.lat, 59.9343);
+  assert.equal(o.lng, 30.3351);
+  await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+  const feed = (await ok('GET', '/orders/nearby', { token: W })).find((x) => x.id === o.id);
+  assert.ok(feed, 'заявка в ленте');
+  assert.equal(feed.lat, undefined, 'точная точка скрыта до принятия');
+  assert.equal(feed.address, undefined);
+  assert.equal(feed.approx_lat, 59.93);
+  assert.equal(feed.approx_lng, 30.34);
+  const taken = await ok('POST', `/orders/${o.id}/accept`, { token: W });
+  assert.equal(taken.lat, 59.9343, 'после принятия точная точка видна');
+  assert.equal(taken.approx_lat, undefined);
+  await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+});
+await t('без точки используется центр района (обратная совместимость)', async () => {
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ district: 'nevsky' }) });
+  assert.equal(o.lat, 59.9);
+  assert.equal(o.lng, 30.47);
+  await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+});
+await t('один номер — две роли, переключение на сервере', async () => {
+  const mine = await ok('POST', '/orders', { token: C, body: orderBody({ lat: 59.95, lng: 30.31 }) });
+  await ok('POST', new URL(mine.pay_url).pathname + '/confirm');
+  const u = await ok('POST', '/me/role', { token: C, body: { role: 'contractor' } });
+  assert.equal(u.role, 'contractor');
+  assert.ok(u.profile, 'профиль исполнителя создан');
+  assert.equal(u.profile.verified, false);
+  await fail(400, 'POST', '/me/role', { token: C, body: { role: 'admin' } });
+  await fail(403, 'POST', '/orders', { token: C, body: orderBody() }); // создавать заявки можно только в режиме заказчика
+  await ok('POST', '/me', { token: C, body: { legal_type: 'npd', inn: '111222333444', home_district: 'petrogradsky' } });
+  await ok('POST', `/admin/contractors/${cust.user.id}/verify`, { admin: 'adm' });
+  assert.equal((await ok('GET', '/orders/nearby', { token: C })).filter((x) => x.id === mine.id).length, 0, 'своя заявка не в ленте');
+  await fail(403, 'POST', `/orders/${mine.id}/accept`, { token: C });
+  await fail(404, 'GET', `/orders/${mine.id}`, { token: C });
+  const back = await ok('POST', '/me/role', { token: C, body: { role: 'customer' } });
+  assert.equal(back.role, 'customer');
+  assert.equal(back.profile.verified, true, 'профиль сохраняется при переключении');
+  const own = await ok('GET', `/orders/${mine.id}`, { token: C });
+  assert.ok(!own.actions.includes('accept'));
+  assert.ok(own.actions.includes('cancel'));
+  // повторный вход возвращает последний режим
+  app.db.prepare('DELETE FROM codes').run();
+  await ok('POST', '/auth/send', { body: { phone: '+7 (999) 111-22-33' } });
+  const again = await ok('POST', '/auth/verify', { body: { phone: '+7 (999) 111-22-33', code: '1234' } });
+  assert.equal(again.user.id, cust.user.id);
+  assert.equal(again.user.role, 'customer');
+  await ok('POST', `/orders/${mine.id}/cancel`, { token: C });
+});
+await t('новая регистрация без выбора роли — заказчик', async () => {
+  app.db.prepare('DELETE FROM codes').run();
+  await ok('POST', '/auth/send', { body: { phone: '79997776655' } });
+  const r = await ok('POST', '/auth/verify', { body: { phone: '79997776655', code: '1234', name: 'Новый' } });
+  assert.equal(r.user.role, 'customer');
+});
+await t('/config отдаёт границы и центр города для карты', async () => {
+  const c = await ok('GET', '/config');
+  assert.ok(c.city_center.lat > 59 && c.city_center.lng > 30);
+  assert.ok(c.bounds.south < c.bounds.north && c.bounds.west < c.bounds.east);
+});
+
 await app.close();
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`\nВсе проверки пройдены: ${passed}`);

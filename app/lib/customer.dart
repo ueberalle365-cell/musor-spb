@@ -7,12 +7,13 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'map.dart';
 import 'order.dart';
 import 'ui.dart';
 
 class CustomerHome extends StatefulWidget {
-  final VoidCallback onLogout;
-  const CustomerHome({super.key, required this.onLogout});
+  final VoidCallback onChanged;
+  const CustomerHome({super.key, required this.onChanged});
 
   @override
   State<CustomerHome> createState() => _CustomerHomeState();
@@ -50,7 +51,7 @@ class _CustomerHomeState extends State<CustomerHome> {
         return;
       }
       if (Api.instance.token == null) {
-        widget.onLogout();
+        widget.onChanged();
         return;
       }
       setState(() => _error = e.message);
@@ -59,7 +60,7 @@ class _CustomerHomeState extends State<CustomerHome> {
 
   Future<void> _logout() async {
     await Api.instance.logout();
-    widget.onLogout();
+    widget.onChanged();
   }
 
   Future<void> _openOrder(String id) async {
@@ -81,8 +82,9 @@ class _CustomerHomeState extends State<CustomerHome> {
     final name = (Api.instance.user?['name'] as String?) ?? '';
     return Scaffold(
       appBar: AppBar(
-        title: Text(name.isEmpty ? 'Мои заявки' : 'Здравствуйте, $name'),
+        title: Text(name.isEmpty ? 'TrashOut' : 'Здравствуйте, $name'),
         actions: [IconButton(onPressed: _logout, icon: const Icon(Icons.logout), tooltip: 'Выйти')],
+        bottom: RoleSwitchBar(onChanged: widget.onChanged),
       ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _create,
@@ -138,6 +140,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   final _floor = TextEditingController(text: '1');
   bool _elevator = true;
   DateTime? _when;
+  LatLng? _point;
   final List<Uint8List> _photos = [];
   bool _busy = false;
 
@@ -171,6 +174,22 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     final per = cfg['floor_surcharge'] as int;
     final int extra = _elevator ? 0 : (floor - 1).clamp(0, 10).toInt() * per;
     return (base as int) + extra;
+  }
+
+  Future<void> _pickPoint() async {
+    if (_district == null) {
+      toast(context, 'Сначала выберите район');
+      return;
+    }
+    final p = await Navigator.push<LatLng>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PickPointScreen(initialCenter: districtCenter(cfg, _district), initialPoint: _point),
+      ),
+    );
+    if (p != null && mounted) {
+      setState(() => _point = p);
+    }
   }
 
   Future<void> _pickWhen() async {
@@ -221,6 +240,10 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
       toast(context, 'Укажите адрес');
       return;
     }
+    if (_point == null) {
+      toast(context, 'Укажите точку на карте');
+      return;
+    }
     if (_when == null) {
       toast(context, 'Выберите дату и время');
       return;
@@ -236,6 +259,8 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
         'volume': _volume,
         'district': _district,
         'address': _address.text.trim(),
+        'lat': _point!.latitude,
+        'lng': _point!.longitude,
         'floor': int.tryParse(_floor.text) ?? 1,
         'elevator': _elevator,
         'scheduled_at': _when!.millisecondsSinceEpoch ~/ 1000,
@@ -297,6 +322,8 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
             decoration: const InputDecoration(
                 labelText: 'Адрес', hintText: 'Улица, дом, подъезд, квартира', border: OutlineInputBorder()),
           ),
+          const SizedBox(height: 14),
+          MapPickField(point: _point, onTap: _pickPoint),
           const SizedBox(height: 14),
           Row(
             children: [

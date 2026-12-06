@@ -1,4 +1,4 @@
-// Мусор СПб — бэкенд MVP. Без внешних зависимостей: Node.js 22+ (node:sqlite).
+// TrashOut — бэкенд MVP. Без внешних зависимостей: Node.js 22+ (node:sqlite).
 // Деньги — в копейках. Оплата: демо-провайдер (MOCK_PAYMENTS=1) либо внешний через вебхук.
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -27,6 +27,11 @@ export const DISTRICTS = [
   ['frunzensky', 'Фрунзенский', 59.870, 30.380],
   ['tsentralny', 'Центральный', 59.935, 30.360],
 ].map(([id, name, lat, lng]) => ({ id, name, lat, lng }));
+
+// Границы Санкт-Петербурга (с запасом) — точка заявки на карте должна лежать внутри.
+export const CITY_BOUNDS = { south: 59.6, north: 60.25, west: 29.55, east: 30.85 };
+export const CITY_CENTER = { lat: 59.9386, lng: 30.3141 };
+const inCity = (lat, lng) => lat >= CITY_BOUNDS.south && lat <= CITY_BOUNDS.north && lng >= CITY_BOUNDS.west && lng <= CITY_BOUNDS.east;
 
 // licensed: перевозка отходов требует лицензии — такие типы берут только ИП/ООО с номером лицензии.
 export const TYPES = [
@@ -204,8 +209,8 @@ export function start(opts = {}) {
   const profileOf = (id) => one('SELECT * FROM contractors WHERE user_id = ?', id);
   function publicUser(u) {
     const out = { id: u.id, phone: u.phone, role: u.role, name: u.name || '' };
-    if (u.role === 'contractor') {
-      const p = profileOf(u.id) || {};
+    const p = profileOf(u.id);
+    if (p) {
       out.profile = { legal_type: p.legal_type || '', inn: p.inn || '', waste_license: p.waste_license || '', verified: !!p.verified, rating: p.rating || 0, rating_count: p.rating_count || 0, penalty: p.penalty || 0, home_district: p.home_district || '' };
     }
     return out;
@@ -269,7 +274,7 @@ export function start(opts = {}) {
       else if (s === 'done') a.push('confirm', 'dispute');
       else if (s === 'paid_out' && !one('SELECT 1 AS x FROM reviews WHERE order_id=? AND author_id=?', o.id, viewer.id)) a.push('review');
     } else if (viewer.role === 'contractor') {
-      if (s === 'open' && !o.contractor_id) a.push('accept');
+      if (s === 'open' && !o.contractor_id && o.customer_id !== viewer.id) a.push('accept');
       if (isContractor) {
         if (s === 'accepted') a.push('en_route', 'release');
         if (s === 'en_route') a.push('arrived', 'release');
@@ -292,7 +297,12 @@ export function start(opts = {}) {
       actions: actionsFor(o, viewer, isCustomer, isContractor),
     };
     if (viewer.role === 'customer') out.price = o.price; else out.payout = o.price - o.commission;
-    if (isCustomer || isContractor) { out.address = o.address; out.comment = o.comment || ''; }
+    if (isCustomer || isContractor) {
+      out.address = o.address; out.comment = o.comment || '';
+      out.lat = o.lat; out.lng = o.lng; // точная точка — только участникам заявки
+    } else {
+      out.approx_lat = Math.round(o.lat * 100) / 100; out.approx_lng = Math.round(o.lng * 100) / 100; // ≈ 1 км
+    }
     if (isContractor) {
       const c = one('SELECT name, phone FROM users WHERE id = ?', o.customer_id);
       out.customer_name = c?.name || ''; out.customer_phone = c?.phone || '';
@@ -322,6 +332,7 @@ export function start(opts = {}) {
     city: 'Санкт-Петербург', districts: DISTRICTS,
     types: TYPES.filter((t) => cfg.enabledTypes.includes(t.id)), volumes: VOLUMES,
     tariff: TARIFF, floor_surcharge: FLOOR_SURCHARGE, commission_percent: cfg.commission,
+    city_center: CITY_CENTER, bounds: CITY_BOUNDS,
   }));
   add('GET', '/uploads/:file', null, ({ params }) => {
     if (!/^[a-f0-9-]+\.(jpg|png)$/.test(params.file)) throw new HttpError(404, 'Не найдено');
@@ -358,10 +369,10 @@ export function start(opts = {}) {
     run('DELETE FROM codes WHERE phone = ?', phone);
     let user = one('SELECT * FROM users WHERE phone = ?', phone);
     if (!user) {
-      if (!['customer', 'contractor'].includes(body.role)) throw bad('Выберите роль');
+      const role = body.role === 'contractor' ? 'contractor' : 'customer';
       const id = uid();
-      run('INSERT INTO users(id, phone, role, name, created_at) VALUES (?,?,?,?,?)', id, phone, body.role, String(body.name || '').slice(0, 60), now());
-      if (body.role === 'contractor') run('INSERT INTO contractors(user_id) VALUES (?)', id);
+      run('INSERT INTO users(id, phone, role, name, created_at) VALUES (?,?,?,?,?)', id, phone, role, String(body.name || '').slice(0, 60), now());
+      if (role === 'contractor') run('INSERT INTO contractors(user_id) VALUES (?)', id);
       user = one('SELECT * FROM users WHERE id = ?', id);
     }
     const token = crypto.randomBytes(32).toString('hex');
@@ -388,6 +399,14 @@ export function start(opts = {}) {
     return publicUser(one('SELECT * FROM users WHERE id = ?', user.id));
   });
 
+  // Один аккаунт — две роли. Сервер помнит, в каком режиме сейчас работает пользователь.
+  add('POST', '/me/role', 'any', ({ user, body }) => {
+    if (!['customer', 'contractor'].includes(body.role)) throw bad('Неверная роль');
+    run('UPDATE users SET role = ? WHERE id = ?', body.role, user.id);
+    if (body.role === 'contractor') run('INSERT OR IGNORE INTO contractors(user_id) VALUES (?)', user.id);
+    return publicUser(one('SELECT * FROM users WHERE id = ?', user.id));
+  });
+
   // ---------- заявки ----------
   add('POST', '/orders', 'customer', ({ user, body }) => {
     if (!cfg.mockPayments) throw new HttpError(503, 'Платёжный провайдер не подключён');
@@ -405,11 +424,17 @@ export function start(opts = {}) {
     if (!Number.isFinite(scheduled) || scheduled < now() - 60) throw bad('Выберите время в будущем');
     const photos = Array.isArray(body.photos) ? body.photos : [];
     if (photos.length < 1 || photos.length > 5) throw bad('Добавьте от 1 до 5 фото «до»');
+    let lat = d.lat, lng = d.lng;
+    if (body.lat != null || body.lng != null) {
+      lat = Number(body.lat); lng = Number(body.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw bad('Неверная точка на карте');
+      if (!inCity(lat, lng)) throw bad('Точка должна быть в пределах Санкт-Петербурга');
+    }
     const price = calcPrice(type, volume, floor, elevator);
     const id = uid(), payId = uid(), t = now();
     tx(() => {
       run('INSERT INTO orders(id, customer_id, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        id, user.id, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, d.lat, d.lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
+        id, user.id, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, lat, lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
       run('INSERT INTO payments(id, order_id, status, amount, provider, created_at) VALUES (?,?,?,?,?,?)', payId, id, 'pending', price, 'mock', t);
       logEvent(id, user.id, null, 'awaiting_payment');
       photos.forEach((p) => savePhoto(id, 'before', p));
@@ -424,7 +449,7 @@ export function start(opts = {}) {
     const prof = profileOf(user.id);
     const d = districtOf(url.searchParams.get('district') || prof?.home_district || 'tsentralny') || districtOf('tsentralny');
     const maxKm = Math.min(Number(url.searchParams.get('max_km')) || 60, 200);
-    return all("SELECT * FROM orders WHERE status = 'open' AND contractor_id IS NULL")
+    return all("SELECT * FROM orders WHERE status = 'open' AND contractor_id IS NULL AND customer_id != ?", user.id)
       .filter((o) => contractorCanTake(user.id, o.waste_type))
       .map((o) => ({ o, km: haversineKm(d.lat, d.lng, o.lat, o.lng) }))
       .filter((x) => x.km <= maxKm)
@@ -433,13 +458,14 @@ export function start(opts = {}) {
   });
   add('GET', '/orders/:id', 'any', ({ user, params }) => {
     const o = getOrder(params.id);
-    const ok = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id || (o.status === 'open' && !o.contractor_id));
+    const ok = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id || (o.status === 'open' && !o.contractor_id && o.customer_id !== user.id));
     if (!ok) throw new HttpError(404, 'Заявка не найдена');
     return shapeOrder(o, user);
   });
   add('POST', '/orders/:id/accept', 'contractor', ({ user, params }) => {
     const o = getOrder(params.id);
     if (!o) throw new HttpError(404, 'Заявка не найдена');
+    if (o.customer_id === user.id) throw new HttpError(403, 'Нельзя принять собственную заявку');
     const p = profileOf(user.id);
     if (!p?.verified) throw new HttpError(403, 'Профиль ещё не проверен администратором');
     if (p.penalty >= 5) throw new HttpError(403, 'Приём заявок временно ограничен из-за штрафных баллов');
@@ -535,7 +561,7 @@ export function start(opts = {}) {
     const p = one('SELECT * FROM payments WHERE id = ?', params.id);
     if (!p) throw new HttpError(404, 'Не найдено');
     const rub = (p.amount / 100).toFixed(2).replace('.', ',');
-    const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Оплата</title>
+    const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TrashOut — оплата</title>
 <style>body{font-family:system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 20px;text-align:center}button{font-size:18px;padding:14px 28px;border:0;border-radius:12px;background:#2e7d32;color:#fff}.tag{color:#b26a00;font-size:13px}</style></head><body>
 <p class="tag">ДЕМО-ОПЛАТА (тестовый режим, деньги не списываются)</p><h2>К оплате: ${rub} ₽</h2>
 <p>Деньги удерживаются до подтверждения выполнения.</p>
@@ -612,7 +638,7 @@ export function start(opts = {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const app = start();
-  console.log(`Мусор СПб: API слушает порт ${app.cfg.port}`);
+  console.log(`TrashOut: API слушает порт ${app.cfg.port}`);
   if (app.cfg.devCode) console.warn('ВНИМАНИЕ: включён DEV_CODE — SMS не отправляются. Не используйте в бою.');
   if (app.cfg.mockPayments) console.warn('ВНИМАНИЕ: включена ДЕМО-оплата (MOCK_PAYMENTS=1). Реальные деньги не принимаются.');
 }

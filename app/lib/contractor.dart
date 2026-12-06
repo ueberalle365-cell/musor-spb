@@ -3,12 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'map.dart';
 import 'order.dart';
 import 'ui.dart';
 
 class ContractorHome extends StatefulWidget {
-  final VoidCallback onLogout;
-  const ContractorHome({super.key, required this.onLogout});
+  final VoidCallback onChanged;
+  const ContractorHome({super.key, required this.onChanged});
 
   @override
   State<ContractorHome> createState() => _ContractorHomeState();
@@ -16,21 +17,51 @@ class ContractorHome extends StatefulWidget {
 
 class _ContractorHomeState extends State<ContractorHome> {
   int _tab = 0;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Подтягиваем профиль, чтобы статус «проверен» появился без перезапуска.
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) => _refreshProfile());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshProfile() async {
+    try {
+      await Api.instance.refreshMe();
+      if (mounted) {
+        setState(() {});
+      }
+    } on ApiException {
+      if (mounted && Api.instance.token == null) {
+        widget.onChanged();
+      }
+    }
+  }
 
   Future<void> _logout() async {
     await Api.instance.logout();
-    widget.onLogout();
+    widget.onChanged();
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = <Widget>[
-      const _OrdersTab(feed: true),
-      const _OrdersTab(feed: false),
+      _OrdersTab(feed: true),
+      _OrdersTab(feed: false),
       _ProfileTab(onLogout: _logout),
     ];
     return Scaffold(
-      appBar: AppBar(title: const Text('Мусор СПб · Исполнитель')),
+      appBar: AppBar(
+        title: const Text('TrashOut'),
+        bottom: RoleSwitchBar(onChanged: widget.onChanged),
+      ),
       body: pages[_tab],
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
@@ -57,6 +88,7 @@ class _OrdersTabState extends State<_OrdersTab> {
   List<Map<String, dynamic>>? _orders;
   String? _error;
   late String _district;
+  bool _showMap = false;
   Timer? _timer;
 
   @override
@@ -115,23 +147,49 @@ class _OrdersTabState extends State<_OrdersTab> {
         if (widget.feed)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-            child: PickerField(
-              label: 'Ищу заявки рядом с районом',
-              value: _district,
-              items: districts.map((d) => MapEntry(d['id'] as String, d['name'] as String)).toList(),
-              onChanged: (v) {
-                if (v != null) {
-                  setState(() {
-                    _district = v;
-                    _orders = null;
-                  });
-                  _load();
-                }
-              },
+            child: Row(
+              children: [
+                Expanded(
+                  child: PickerField(
+                    label: 'Ищу заявки рядом с районом',
+                    value: _district,
+                    items: districts.map((d) => MapEntry(d['id'] as String, d['name'] as String)).toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() {
+                          _district = v;
+                          _orders = null;
+                        });
+                        _load();
+                      }
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  onPressed: () => setState(() => _showMap = !_showMap),
+                  icon: Icon(_showMap ? Icons.list : Icons.map_outlined),
+                  tooltip: _showMap ? 'Списком' : 'На карте',
+                ),
+              ],
             ),
           ),
-        Expanded(child: _list()),
+        Expanded(child: (widget.feed && _showMap) ? _mapView() : _list()),
       ],
+    );
+  }
+
+  Widget _mapView() {
+    final list = _orders;
+    if (list == null) {
+      return _error != null
+          ? ErrorView(message: _error!, onRetry: _load)
+          : const Center(child: CircularProgressIndicator());
+    }
+    return OrdersMapView(
+      orders: list,
+      center: districtCenter(Api.instance.config!, _district),
+      onOpen: _open,
     );
   }
 

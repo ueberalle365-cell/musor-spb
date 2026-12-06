@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'map.dart';
 import 'ui.dart';
 
 class OrderScreen extends StatefulWidget {
@@ -230,6 +231,9 @@ class _OrderScreenState extends State<OrderScreen> {
     final amount = o['price'] ?? o['payout'];
     final isContractor = Api.instance.isContractor;
     final contractor = o['contractor'] as Map<String, dynamic>?;
+    final exact = exactPoint(o);
+    final approx = approxPoint(o);
+    final routeStatuses = ['accepted', 'en_route', 'arrived'];
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -249,6 +253,24 @@ class _OrderScreenState extends State<OrderScreen> {
           _row('Заказчик', '${o['customer_name'] ?? ''} ${o['customer_phone']}'),
         if (contractor != null)
           _row('Исполнитель', '${contractor['name']} +${contractor['phone']}  ★ ${(contractor['rating'] as num).toStringAsFixed(1)}'),
+        if (exact != null || approx != null) ...[
+          const SizedBox(height: 12),
+          MapPreview(point: exact ?? approx!, approximate: exact == null),
+          if (exact == null)
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text('Точное место и адрес откроются после принятия заявки.', style: TextStyle(fontSize: 12)),
+            ),
+          if (exact != null && isContractor && routeStatuses.contains(status))
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: FilledButton.tonalIcon(
+                onPressed: () => showRouteSheet(context, exact),
+                icon: const Icon(Icons.directions),
+                label: const Text('Построить маршрут'),
+              ),
+            ),
+        ],
         if (photos.isNotEmpty) ...[
           const SizedBox(height: 12),
           const Text('Фото', style: TextStyle(fontWeight: FontWeight.w600)),
