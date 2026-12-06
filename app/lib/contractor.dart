@@ -95,7 +95,7 @@ class _OrdersTabState extends State<_OrdersTab> {
   void initState() {
     super.initState();
     final home = (Api.instance.user?['profile'] as Map<String, dynamic>?)?['home_district'] as String?;
-    _district = (home == null || home.isEmpty) ? 'tsentralny' : home;
+    _district = (home == null || home.isEmpty) ? 'all' : home;
     _load();
     _timer = Timer.periodic(const Duration(seconds: 20), (_) async { await Api.instance.syncPendingDeletes(); await _load(); });
   }
@@ -129,51 +129,16 @@ class _OrdersTabState extends State<_OrdersTab> {
 
   @override
   Widget build(BuildContext context) {
-    final profile = Api.instance.user?['profile'] as Map<String, dynamic>?;
-    final verified = profile?['verified'] == true;
-    final districts = (Api.instance.config!['districts'] as List<dynamic>)
-        .map((e) => e as Map<String, dynamic>)
-        .toList();
     return Column(
       children: [
         if (!Api.instance.isOnline) Container(width: double.infinity, padding: const EdgeInsets.all(8), color: Colors.orange.shade100, child: const Text('Нет подключения к интернету', textAlign: TextAlign.center)),
-        if (!verified)
-          Container(
-            width: double.infinity,
-            color: Colors.orange.shade100,
-            padding: const EdgeInsets.all(12),
-            child: const Text(
-                'Профиль ещё не проверен. Заполните данные во вкладке «Профиль» — после проверки можно будет принимать заявки.'),
-          ),
         if (widget.feed)
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-            child: Row(
-              children: [
-                Expanded(
-                  child: PickerField(
-                    label: 'Ищу заявки рядом с районом',
-                    value: _district,
-                    items: districts.map((d) => MapEntry(d['id'] as String, d['name'] as String)).toList(),
-                    onChanged: (v) {
-                      if (v != null) {
-                        setState(() {
-                          _district = v;
-                          _orders = null;
-                        });
-                        _load();
-                      }
-                    },
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  onPressed: () => setState(() => _showMap = !_showMap),
-                  icon: Icon(_showMap ? Icons.list : Icons.map_outlined),
-                  tooltip: _showMap ? 'Списком' : 'На карте',
-                ),
-              ],
-            ),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+            child: Row(children: [
+              const Expanded(child: Text('Районы поиска — из профиля', style: TextStyle(fontSize: 12))),
+              IconButton.filledTonal(onPressed: () => setState(() => _showMap = !_showMap), icon: Icon(_showMap ? Icons.list : Icons.map_outlined), tooltip: _showMap ? 'Списком' : 'На карте'),
+            ]),
           ),
         Expanded(child: (widget.feed && _showMap) ? _mapView() : _list()),
       ],
@@ -230,10 +195,8 @@ class _ProfileTab extends StatefulWidget {
 
 class _ProfileTabState extends State<_ProfileTab> {
   late final TextEditingController _name;
-  late final TextEditingController _inn;
-  late final TextEditingController _license;
-  String _legal = '';
-  String _home = '';
+  String _legal = 'individual';
+  final Set<String> _homes = <String>{};
   bool _busy = false;
 
   @override
@@ -242,17 +205,16 @@ class _ProfileTabState extends State<_ProfileTab> {
     final u = Api.instance.user!;
     final p = (u['profile'] as Map<String, dynamic>?) ?? <String, dynamic>{};
     _name = TextEditingController(text: (u['name'] as String?) ?? '');
-    _inn = TextEditingController(text: (p['inn'] as String?) ?? '');
-    _license = TextEditingController(text: (p['waste_license'] as String?) ?? '');
-    _legal = (p['legal_type'] as String?) ?? '';
-    _home = (p['home_district'] as String?) ?? '';
+    final savedLegal = (p['contractor_status'] as String?) ?? (p['legal_type'] as String?) ?? 'individual';
+    _legal = ({'npd': 'individual', 'ip': 'company', 'ooo': 'company'}[savedLegal] ?? savedLegal);
+    if (!['company', 'individual'].contains(_legal)) _legal = 'individual';
+    final saved = (p['home_districts'] as List<dynamic>?) ?? ((p['home_district'] as String?)?.split(',') ?? <String>[]);
+    _homes.addAll(saved.where((e) => e.toString().isNotEmpty).map((e) => e.toString()));
   }
 
   @override
   void dispose() {
     _name.dispose();
-    _inn.dispose();
-    _license.dispose();
     super.dispose();
   }
 
@@ -262,12 +224,10 @@ class _ProfileTabState extends State<_ProfileTab> {
       await Api.instance.updateProfile({
         'name': _name.text.trim(),
         'legal_type': _legal,
-        'inn': _inn.text.trim(),
-        'waste_license': _license.text.trim(),
-        'home_district': _home,
+        'home_districts': _homes.toList(),
       });
       if (mounted) {
-        toast(context, 'Сохранено. Изменение данных требует повторной проверки.');
+        toast(context, 'Профиль сохранён.');
       }
     } on ApiException catch (e) {
       if (mounted) {
@@ -283,19 +243,18 @@ class _ProfileTabState extends State<_ProfileTab> {
   Widget build(BuildContext context) {
     final u = Api.instance.user!;
     final p = (u['profile'] as Map<String, dynamic>?) ?? <String, dynamic>{};
-    final verified = p['verified'] == true;
     final districts = (Api.instance.config!['districts'] as List<dynamic>)
         .map((e) => e as Map<String, dynamic>)
         .toList();
     final rating = (p['rating'] as num?) ?? 0;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(10),
       children: [
         Row(
           children: [
-            Icon(verified ? Icons.verified : Icons.hourglass_top, color: verified ? Colors.green : Colors.orange),
+            Icon(Icons.person_pin_circle_outlined, color: Colors.green),
             const SizedBox(width: 8),
-            Expanded(child: Text(verified ? 'Профиль проверен' : 'Профиль на проверке')),
+            const Expanded(child: Text('Профиль исполнителя')),
             Text('★ ${rating.toStringAsFixed(1)} (${p['rating_count'] ?? 0})'),
           ],
         ),
@@ -310,40 +269,16 @@ class _ProfileTabState extends State<_ProfileTab> {
           controller: _name,
           decoration: const InputDecoration(labelText: 'Имя', border: OutlineInputBorder()),
         ),
-        const SizedBox(height: 14),
-        PickerField(
-          label: 'Статус',
-          value: _legal.isEmpty ? null : _legal,
-          items: const [
-            MapEntry('npd', 'Самозанятый'),
-            MapEntry('ip', 'ИП'),
-            MapEntry('ooo', 'ООО'),
-          ],
-          onChanged: (v) => setState(() => _legal = v ?? ''),
-        ),
-        const SizedBox(height: 14),
-        TextField(
-          controller: _inn,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'ИНН (10 или 12 цифр)', border: OutlineInputBorder()),
-        ),
-        const SizedBox(height: 14),
-        TextField(
-          controller: _license,
-          decoration: const InputDecoration(
-              labelText: 'Номер лицензии на отходы (для ИП/ООО)', border: OutlineInputBorder()),
-        ),
-        const SizedBox(height: 14),
-        PickerField(
-          label: 'Основной район работы',
-          value: _home.isEmpty ? null : _home,
-          items: districts.map((d) => MapEntry(d['id'] as String, d['name'] as String)).toList(),
-          onChanged: (v) => setState(() => _home = v ?? ''),
-        ),
+        const SizedBox(height: 6),
+        PickerField(label: 'Статус', value: _legal, items: const [MapEntry('company', 'Компания'), MapEntry('individual', 'Физ.лицо')], onChanged: (v) => setState(() => _legal = v ?? 'individual')),
         const SizedBox(height: 8),
-        const Text(
-            'Вывоз бытового, крупногабаритного и строительного мусора доступен только ИП и ООО с лицензией. Самозанятые берут вынос мусора.',
-            style: TextStyle(fontSize: 12)),
+        const Text('Районы работы (можно выбрать несколько или все)', style: TextStyle(fontWeight: FontWeight.w600)),
+        Wrap(spacing: 6, runSpacing: 0, children: [
+          ChoiceChip(label: const Text('Все районы'), selected: _homes.isEmpty || _homes.length == districts.length, onSelected: (_) => setState(() { if (_homes.length == districts.length) { _homes.clear(); } else { _homes..clear()..addAll(districts.map((d) => d['id'] as String)); } })),
+          for (final d in districts) ChoiceChip(label: Text(d['name'] as String), selected: _homes.contains(d['id']), onSelected: (v) => setState(() { if (v) { _homes.add(d['id'] as String); } else { _homes.remove(d['id']); } }))
+        ]),
+        const SizedBox(height: 4),
+        const Text('Районы можно не выбирать — тогда поиск заявок будет идти по всему городу. Выносить и вывозить могут все исполнители.', style: TextStyle(fontSize: 12)),
         const SizedBox(height: 16),
         FilledButton(onPressed: _busy ? null : _save, child: Text(_busy ? 'Сохраняем…' : 'Сохранить')),
         const SizedBox(height: 8),

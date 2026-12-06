@@ -118,7 +118,7 @@ class PickerField extends StatelessWidget {
   Widget build(BuildContext context) {
     final has = items.any((e) => e.key == value);
     return InputDecorator(
-      decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+      decoration: InputDecoration(labelText: label, isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7), border: const OutlineInputBorder()),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<String>(
           isExpanded: true,
@@ -227,7 +227,7 @@ class OrderCard extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(9),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -244,6 +244,7 @@ class OrderCard extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text('${order['district_name'] ?? ''} р-н · ${order['scheduled_at'] is int ? fmtDate(order['scheduled_at'] as int) : ''}'
+                  '${order['scheduled_until'] is int ? ' — ${fmtDate(order['scheduled_until'] as int)}' : ''}'
                   '${km != null ? ' · $km км' : ''}'),
               const SizedBox(height: 8),
               Container(

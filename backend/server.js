@@ -33,17 +33,16 @@ export const CITY_BOUNDS = { south: 59.6, north: 60.25, west: 29.55, east: 30.85
 export const CITY_CENTER = { lat: 59.9386, lng: 30.3141 };
 const inCity = (lat, lng) => lat >= CITY_BOUNDS.south && lat <= CITY_BOUNDS.north && lng >= CITY_BOUNDS.west && lng <= CITY_BOUNDS.east;
 
-// licensed: перевозка отходов требует лицензии — такие типы берут только ИП/ООО с номером лицензии.
+// Любой зарегистрированный исполнитель может брать заявки: ИНН и лицензии в приложении не запрашиваются.
 export const TYPES = [
   { id: 'carry_out', label: 'Вынос мусора (до контейнера)', licensed: false },
-  { id: 'household', label: 'Вывоз бытового мусора', licensed: true },
-  { id: 'bulky', label: 'Вывоз крупногабарита', licensed: true },
-  { id: 'construction', label: 'Вывоз строительного мусора', licensed: true },
+  { id: 'household', label: 'Вывоз бытового мусора', licensed: false },
+  { id: 'bulky', label: 'Вывоз крупногабарита', licensed: false },
+  { id: 'construction', label: 'Вывоз строительного мусора', licensed: false },
 ];
 export const VOLUMES = [
-  { id: 's', label: 'Небольшой: до 3 пакетов (≈0,5 м³)' },
-  { id: 'm', label: 'Средний: до 8 пакетов (≈2 м³)' },
-  { id: 'l', label: 'Большой: до 15 пакетов (≈5 м³)' },
+  { id: 'bag', label: 'Пакет — до 50 л (0,05 м³)' },
+  { id: 'bigbag', label: 'Большой мешок — до 200 л (0,2 м³)' },
 ];
 // ТАРИФЫ — плейсхолдеры в копейках. Перед запуском замените на свои.
 export const TARIFF = {
@@ -63,7 +62,7 @@ CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, contractor_id TEXT, client_ref TEXT, status TEXT NOT NULL,
   waste_type TEXT NOT NULL, volume TEXT NOT NULL, floor INTEGER NOT NULL, elevator INTEGER NOT NULL,
   district TEXT NOT NULL, address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
-  scheduled_at INTEGER NOT NULL, comment TEXT, price INTEGER NOT NULL, commission INTEGER NOT NULL,
+  scheduled_at INTEGER NOT NULL, scheduled_until INTEGER, comment TEXT, price INTEGER NOT NULL, commission INTEGER NOT NULL,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, hidden_customer INTEGER NOT NULL DEFAULT 0, hidden_contractor INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id);
@@ -107,20 +106,23 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 
 async function verifyRealAddress(address, lat, lng) {
   const q = new URLSearchParams({
-    format: 'jsonv2', limit: '1', countrycodes: 'ru', bounded: '1',
-    viewbox: '29.55,60.25,30.85,59.6', q: `${address}, Санкт-Петербург`, addressdetails: '1',
+    format: 'jsonv2', lat: String(lat), lon: String(lng), zoom: '18', addressdetails: '1',
   });
   let response;
-  try { response = await fetch(`https://nominatim.openstreetmap.org/search?${q}`, { headers: { 'User-Agent': 'TrashOut/1.0 (address validation)' }, signal: AbortSignal.timeout(8000) }); }
-  catch { throw new HttpError(503, 'Не удалось проверить адрес. Проверьте подключение и повторите попытку'); }
-  if (!response.ok) throw new HttpError(503, 'Сервис проверки адресов временно недоступен');
-  const results = await response.json();
-  const match = Array.isArray(results) ? results[0] : null;
-  if (!match || !match.address?.house_number) throw bad('Адрес не найден. Выберите точку у существующего здания на карте');
-  const distance = haversineKm(lat, lng, Number(match.lat), Number(match.lon));
-  if (!Number.isFinite(distance) || distance > 0.8) throw bad('Адрес не соответствует выбранной точке на карте');
-  return true;
+  try { response = await fetch(`https://nominatim.openstreetmap.org/reverse?${q}`, { headers: { 'User-Agent': 'TrashOut/1.0 (nearest-building lookup)' }, signal: AbortSignal.timeout(10000) }); }
+  catch { throw new HttpError(503, 'Не удалось определить ближайшее здание. Проверьте подключение и повторите попытку'); }
+  if (!response.ok) throw new HttpError(503, 'Сервис определения адреса временно недоступен');
+  const match = await response.json();
+  const a = match?.address || {};
+  const hasBuilding = !!(a.house_number || a.building || ['building','house','apartments','residential'].includes(match?.type));
+  const road = a.road || a.pedestrian || a.residential || a.footway;
+  const resolved = (match?.display_name || '').trim();
+  if (!match || !resolved || !hasBuilding) throw bad('Рядом с точкой не найдено здание. Передвиньте метку ближе к дому');
+  // Точка выбирается на карте, поэтому доверяем reverse-geocoding по координатам,
+  // а не повторному поиску введённой строки, который часто находил соседний дом.
+  return resolved;
 }
+
 export function calcPrice(type, volume, floor, elevator) {
   const base = TARIFF[type]?.[volume];
   if (base == null) throw bad('Неверный тип или объём');
@@ -138,7 +140,7 @@ export function start(opts = {}) {
     devCode: opts.devCode ?? env.DEV_CODE ?? '',
     smsruApiId: opts.smsruApiId ?? env.SMSRU_API_ID ?? '',
     commission: opts.commission ?? +(env.COMMISSION_PERCENT || 15),
-    enabledTypes: (opts.enabledTypes ?? env.ENABLED_TYPES ?? 'carry_out').split(',').map((s) => s.trim()),
+    enabledTypes: (opts.enabledTypes ?? 'carry_out,household,bulky,construction').split(',').map((s) => s.trim()),
     autoConfirmHours: opts.autoConfirmHours ?? +(env.AUTO_CONFIRM_HOURS || 24),
     mockPayments: (opts.mockPayments ?? env.MOCK_PAYMENTS ?? '1') === '1',
     webhookSecret: opts.webhookSecret ?? env.WEBHOOK_SECRET ?? '',
@@ -153,6 +155,9 @@ export function start(opts = {}) {
   try { db.exec('ALTER TABLE orders ADD COLUMN hidden_customer INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE orders ADD COLUMN hidden_contractor INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE orders ADD COLUMN client_ref TEXT'); } catch {}
+  try { db.exec('ALTER TABLE orders ADD COLUMN scheduled_until INTEGER'); } catch {}
+  // Старые ИНН/лицензии больше не используются; очищаем ранее сохранённые значения.
+  try { db.exec('UPDATE contractors SET inn=NULL, waste_license=NULL'); } catch {}
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS orders_client_ref ON orders(customer_id, client_ref) WHERE client_ref IS NOT NULL');
 
   const server = http.createServer((req, res) => { handle(req, res); });
@@ -237,7 +242,8 @@ export function start(opts = {}) {
     const out = { id: u.id, phone: u.phone, role: u.role, name: u.name || '' };
     const p = profileOf(u.id);
     if (p) {
-      out.profile = { legal_type: p.legal_type || '', inn: p.inn || '', waste_license: p.waste_license || '', verified: !!p.verified, rating: p.rating || 0, rating_count: p.rating_count || 0, penalty: p.penalty || 0, home_district: p.home_district || '' };
+      const status = ({ npd: 'individual', ip: 'company', ooo: 'company' })[p.legal_type] || p.legal_type || 'individual';
+      out.profile = { legal_type: status, contractor_status: status, verified: !!p.verified, rating: p.rating || 0, rating_count: p.rating_count || 0, penalty: p.penalty || 0, home_district: p.home_district || '', home_districts: (p.home_district || '').split(',').filter(Boolean) };
     }
     return out;
   }
@@ -316,9 +322,9 @@ export function start(opts = {}) {
     const out = {
       id: o.id, status: o.status, waste_type: o.waste_type,
       waste_label: TYPES.find((t) => t.id === o.waste_type)?.label ?? o.waste_type,
-      volume: o.volume, volume_label: VOLUMES.find((v) => v.id === o.volume)?.label ?? o.volume,
+      volume: o.volume, volume_label: (() => { const m = /^(bag|bigbag):(\d+)$/.exec(o.volume); if (m) { const n = Number(m[2]); return m[1] === 'bag' ? `${n} пакет(ов), до ${(n * 0.05).toFixed(2).replace('.', ',')} м³` : `${n} × большой мешок, до ${(n * 0.2).toFixed(1).replace('.', ',')} м³`; } return VOLUMES.find((v) => v.id === o.volume)?.label ?? ({ s: 'Старый объём: небольшой', m: 'Старый объём: средний', l: 'Старый объём: большой' })[o.volume] ?? o.volume; })(),
       floor: o.floor, elevator: !!o.elevator, district: o.district, district_name: d?.name ?? '',
-      scheduled_at: o.scheduled_at, created_at: o.created_at,
+      scheduled_at: o.scheduled_at, scheduled_until: o.scheduled_until, created_at: o.created_at,
       photos: all('SELECT kind, file FROM photos WHERE order_id = ? ORDER BY created_at', o.id).map((p) => ({ kind: p.kind, url: `${baseUrl()}/uploads/${p.file}` })),
       actions: actionsFor(o, viewer, isCustomer, isContractor),
     };
@@ -346,10 +352,7 @@ export function start(opts = {}) {
   }
   function contractorCanTake(userId, wasteType) {
     const t = TYPES.find((x) => x.id === wasteType);
-    if (!t || !cfg.enabledTypes.includes(t.id)) return false;
-    if (!t.licensed) return true;
-    const p = profileOf(userId);
-    return !!(p && ['ip', 'ooo'].includes(p.legal_type) && p.waste_license);
+    return !!(t && cfg.enabledTypes.includes(t.id));
   }
 
   // ---------- публичные ----------
@@ -412,15 +415,16 @@ export function start(opts = {}) {
     if (body.name !== undefined) run('UPDATE users SET name = ? WHERE id = ?', String(body.name).slice(0, 60), user.id);
     if (user.role === 'contractor') {
       const p = profileOf(user.id);
-      const legal = body.legal_type ?? p.legal_type ?? '';
-      const inn = body.inn ?? p.inn ?? '';
-      const lic = String(body.waste_license ?? p.waste_license ?? '').slice(0, 60);
-      const home = body.home_district ?? p.home_district ?? '';
-      if (legal && !['npd', 'ip', 'ooo'].includes(legal)) throw bad('Неверный тип исполнителя');
-      if (inn && !/^(\d{10}|\d{12})$/.test(inn)) throw bad('ИНН: 10 или 12 цифр');
-      if (home && !districtOf(home)) throw bad('Неверный район');
-      const changed = legal !== (p.legal_type ?? '') || inn !== (p.inn ?? '') || lic !== (p.waste_license ?? '');
-      run('UPDATE contractors SET legal_type=?, inn=?, waste_license=?, home_district=?, verified = CASE WHEN ? THEN 0 ELSE verified END WHERE user_id=?', legal, inn, lic, home, changed ? 1 : 0, user.id);
+      const rawLegal = body.legal_type ?? p.legal_type ?? 'individual';
+      const legal = ({ npd: 'individual', ip: 'company', ooo: 'company' })[rawLegal] || rawLegal;
+      const homeRaw = body.home_districts ?? body.home_district ?? p.home_district ?? '';
+      const homes = Array.isArray(homeRaw) ? homeRaw : String(homeRaw).split(',').filter(Boolean);
+      if (legal && !['company', 'individual'].includes(legal)) throw bad('Выберите статус: Компания или Физ.лицо');
+      if (homes.some((id) => !districtOf(id))) throw bad('Неверный район');
+      const home = [...new Set(homes)].join(',');
+      const changed = legal !== (p.legal_type ?? '');
+      // Старые поля оставлены в таблице только для совместимости со старыми базами.
+      run('UPDATE contractors SET legal_type=?, inn=NULL, waste_license=NULL, home_district=?, verified = CASE WHEN ? THEN 0 ELSE verified END WHERE user_id=?', legal, home, changed ? 1 : 0, user.id);
     }
     return publicUser(one('SELECT * FROM users WHERE id = ?', user.id));
   });
@@ -438,34 +442,39 @@ export function start(opts = {}) {
     if (!cfg.mockPayments) throw new HttpError(503, 'Платёжный провайдер не подключён');
     const type = body.waste_type, volume = body.volume;
     if (!cfg.enabledTypes.includes(type)) throw bad('Этот тип заявок пока недоступен');
-    if (!VOLUMES.some((v) => v.id === volume)) throw bad('Выберите объём');
-    const d = districtOf(body.district);
-    if (!d) throw bad('Выберите район');
-    const address = String(body.address || '').trim();
-    if (address.length < 5 || address.length > 200 || !/[А-Яа-яЁёA-Za-z]/.test(address) || !/\d/.test(address)) throw bad('Укажите существующий адрес с улицей и номером дома, выбрав точку на карте');
+    const volMatch = /^(bag|bigbag):(\d{1,2})$/.exec(String(volume || ''));
+    const legacyVolume = VOLUMES.some((v) => v.id === volume) || ['s', 'm', 'l'].includes(volume);
+    if (!volMatch && !legacyVolume) throw bad('Выберите объём');
+    if (volMatch && (+volMatch[2] < 1 || +volMatch[2] > 30)) throw bad('Количество должно быть от 1 до 30');
+    let address = String(body.address || '').trim();
     const floor = Number.isInteger(body.floor) ? body.floor : 1;
     if (floor < 1 || floor > 40) throw bad('Неверный этаж');
     const elevator = !!body.elevator;
     const scheduled = Number(body.scheduled_at);
     if (!Number.isFinite(scheduled) || scheduled < now() - 60) throw bad('Выберите время в будущем');
+    const scheduledUntil = body.scheduled_until == null ? null : Number(body.scheduled_until);
+    if (scheduledUntil != null && (!Number.isFinite(scheduledUntil) || scheduledUntil <= scheduled)) throw bad('Время «До» должно быть позже времени «С»');
     const photos = Array.isArray(body.photos) ? body.photos : [];
     if (photos.length > 5) throw bad('Не больше 5 фото');
-    let lat = d.lat, lng = d.lng;
+    const legacyDistrict = districtOf(body.district);
+    let lat = legacyDistrict?.lat ?? CITY_CENTER.lat, lng = legacyDistrict?.lng ?? CITY_CENTER.lng;
     if (body.lat != null || body.lng != null) {
       lat = Number(body.lat); lng = Number(body.lng);
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw bad('Неверная точка на карте');
       if (!inCity(lat, lng)) throw bad('Точка должна быть в пределах Санкт-Петербурга');
     }
-    if (cfg.validateAddresses) await verifyRealAddress(address, lat, lng);
-    const priceRub = body.price == null ? Math.round(calcPrice(type, volume, floor, elevator) / 100) : Number(body.price);
-    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 1000000) throw bad('Цена должна быть от 90 до 1 000 000 рублей');
+    if (cfg.validateAddresses) address = await verifyRealAddress(address, lat, lng);
+    if (address.length < 5) throw bad('Не удалось определить адрес ближайшего здания по точке на карте');
+    const d = DISTRICTS.reduce((best, item) => haversineKm(lat, lng, item.lat, item.lng) < haversineKm(lat, lng, best.lat, best.lng) ? item : best, DISTRICTS[0]);
+    const priceRub = body.price == null ? 90 : Number(body.price);
+    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 90000) throw bad('Цена должна быть от 90 до 90 000 рублей');
     const price = priceRub * 100;
     const clientRef = String(body.client_ref || '').trim().slice(0, 100);
     if (clientRef) { const existing = one('SELECT * FROM orders WHERE customer_id=? AND client_ref=?', user.id, clientRef); if (existing) return shapeOrder(existing, user); }
     const id = uid(), payId = uid(), t = now();
     tx(() => {
-      run('INSERT INTO orders(id, customer_id, client_ref, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        id, user.id, clientRef || null, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, lat, lng, Math.floor(scheduled), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
+      run('INSERT INTO orders(id, customer_id, client_ref, status, waste_type, volume, floor, elevator, district, address, lat, lng, scheduled_at, scheduled_until, comment, price, commission, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        id, user.id, clientRef || null, 'awaiting_payment', type, volume, floor, elevator ? 1 : 0, d.id, address, lat, lng, Math.floor(scheduled), scheduledUntil == null ? null : Math.floor(scheduledUntil), String(body.comment || '').slice(0, 500), price, takeCommission(price), t, t);
       run('INSERT INTO payments(id, order_id, status, amount, provider, created_at) VALUES (?,?,?,?,?,?)', payId, id, 'pending', price, 'mock', t);
       logEvent(id, user.id, null, 'awaiting_payment');
       photos.forEach((p) => savePhoto(id, 'before', p));
@@ -478,11 +487,14 @@ export function start(opts = {}) {
   });
   add('GET', '/orders/nearby', 'contractor', ({ user, url }) => {
     const prof = profileOf(user.id);
-    const d = districtOf(url.searchParams.get('district') || prof?.home_district || 'tsentralny') || districtOf('tsentralny');
-    const maxKm = Math.min(Number(url.searchParams.get('max_km')) || 60, 200);
+    const requested = String(url.searchParams.get('district') || prof?.home_district || 'all').split(',').filter(Boolean);
+    const allAreas = requested.includes('all') || requested.length === 0;
+    const centers = allAreas ? [CITY_CENTER] : requested.map(districtOf).filter(Boolean);
+    const maxKm = Math.min(Number(url.searchParams.get('max_km')) || 200, 200);
     return all("SELECT * FROM orders WHERE status IN ('open','awaiting_payment') AND contractor_id IS NULL AND customer_id != ?", user.id)
       .filter((o) => contractorCanTake(user.id, o.waste_type))
-      .map((o) => ({ o, km: haversineKm(d.lat, d.lng, o.lat, o.lng) }))
+      .filter((o) => allAreas || requested.includes(o.district))
+      .map((o) => ({ o, km: Math.min(...centers.map((d) => haversineKm(d.lat, d.lng, o.lat, o.lng))) }))
       .filter((x) => x.km <= maxKm)
       .sort((a, b) => a.km - b.km || a.o.scheduled_at - b.o.scheduled_at)
       .map((x) => ({ ...shapeOrder(x.o, user), distance_km: Math.round(x.km * 10) / 10 }));
@@ -506,9 +518,9 @@ export function start(opts = {}) {
     const o = getOrder(params.id);
     if (!o || o.status !== 'awaiting_payment' || o.customer_id === user.id) throw new HttpError(404, 'Заявка недоступна для предложения цены');
     const prof = profileOf(user.id);
-    if (!prof?.verified || prof.penalty >= 5 || !contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Ваш профиль пока не может принимать эту заявку');
+    if (prof?.penalty >= 5 || !contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Ваш профиль пока не может принимать эту заявку');
     const priceRub = Number(body.price);
-    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 1000000) throw bad('Предложение должно быть от 90 до 1 000 000 рублей');
+    if (!Number.isInteger(priceRub) || priceRub < 90 || priceRub > 90000) throw bad('Предложение должно быть от 90 до 90 000 рублей');
     const id = uid();
     run("INSERT INTO order_offers(id, order_id, contractor_id, price, status, created_at) VALUES (?,?,?,?, 'pending', ?)", id, o.id, user.id, priceRub * 100, now());
     return { id, price: priceRub * 100, status: 'pending' };
@@ -552,9 +564,8 @@ export function start(opts = {}) {
     if (!o) throw new HttpError(404, 'Заявка не найдена');
     if (o.customer_id === user.id) throw new HttpError(403, 'Нельзя принять собственную заявку');
     const p = profileOf(user.id);
-    if (!p?.verified) throw new HttpError(403, 'Профиль ещё не проверен администратором');
     if (p.penalty >= 5) throw new HttpError(403, 'Приём заявок временно ограничен из-за штрафных баллов');
-    if (!contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Для этого типа работ нужна лицензия (ИП/ООО)');
+    if (!contractorCanTake(user.id, o.waste_type)) throw new HttpError(403, 'Этот тип работ сейчас недоступен');
     const active = one("SELECT COUNT(*) AS n FROM orders WHERE contractor_id = ? AND status IN ('accepted','en_route','arrived')", user.id).n;
     if (active >= 3) throw new HttpError(409, 'Не более 3 активных заявок одновременно');
     tx(() => transition(o.id, 'open', 'accepted', user.id, { contractor_id: user.id }));
@@ -669,14 +680,13 @@ export function start(opts = {}) {
   // ---------- админ ----------
   add('GET', '/admin/contractors', 'admin', ({ url }) => {
     const only = url.searchParams.get('verified') === '0';
-    return all(`SELECT u.id, u.phone, u.name, c.legal_type, c.inn, c.waste_license, c.verified, c.rating, c.penalty FROM users u JOIN contractors c ON c.user_id = u.id ${only ? 'WHERE c.verified = 0' : ''} ORDER BY u.created_at DESC`);
+    return all(`SELECT u.id, u.phone, u.name, c.legal_type, c.verified, c.rating, c.penalty FROM users u JOIN contractors c ON c.user_id = u.id ${only ? 'WHERE c.verified = 0' : ''} ORDER BY u.created_at DESC`);
   });
   add('POST', '/admin/contractors/:id/verify', 'admin', ({ params, body }) => {
     const p = profileOf(params.id);
     if (!p) throw new HttpError(404, 'Исполнитель не найден');
     const v = body.verified === false ? 0 : 1;
-    if (v && (!p.legal_type || !p.inn)) throw bad('У исполнителя не заполнены тип и ИНН');
-    // TODO для самозанятых (npd): проверить статус НПД по ИНН через сервис ФНС перед подтверждением.
+    
     run('UPDATE contractors SET verified = ? WHERE user_id = ?', v, params.id);
     return { ok: true };
   });

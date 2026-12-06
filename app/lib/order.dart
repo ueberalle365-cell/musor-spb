@@ -133,8 +133,8 @@ class _OrderScreenState extends State<OrderScreen> {
     final c = TextEditingController(text: '90');
     final price = await showDialog<int>(context: context, builder: (ctx) => AlertDialog(
       title: const Text('Предложить свою цену'),
-      content: TextField(controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Цена, рублей (от 90)')),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')), FilledButton(onPressed: () { final v = int.tryParse(c.text); if (v != null && v >= 90) Navigator.pop(ctx, v); }, child: const Text('Отправить'))],
+      content: TextField(controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Цена, рублей (90–90 000)')),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')), FilledButton(onPressed: () { final v = int.tryParse(c.text); if (v != null && v >= 90 && v <= 90000) Navigator.pop(ctx, v); }, child: const Text('Отправить'))],
     ));
     if (price != null) await _run(() => Api.instance.offerPrice(widget.orderId, price));
   }
@@ -267,7 +267,7 @@ class _OrderScreenState extends State<OrderScreen> {
     final approx = approxPoint(o);
     final routeStatuses = ['accepted', 'en_route', 'arrived'];
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(10),
       children: [
         Text(o['waste_label'] as String, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
         const SizedBox(height: 6),
@@ -275,7 +275,7 @@ class _OrderScreenState extends State<OrderScreen> {
             style: TextStyle(color: statusColor(status), fontWeight: FontWeight.w700, fontSize: 16)),
         const SizedBox(height: 12),
         _row(isContractor ? 'Вам заплатят' : 'Стоимость', amount == null ? '' : rub(amount as num)),
-        _row('Когда', fmtDate(o['scheduled_at'] as int)),
+        _row('Когда', o['scheduled_until'] is int ? '${fmtDate(o['scheduled_at'] as int)} — ${fmtDate(o['scheduled_until'] as int)}' : fmtDate(o['scheduled_at'] as int)),
         _row('Район', '${o['district_name']}'),
         if (o['address'] != null) _row('Адрес', o['address'] as String),
         _row('Этаж', '${o['floor']}, лифт: ${(o['elevator'] as bool) ? 'есть' : 'нет'}'),

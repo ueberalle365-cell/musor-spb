@@ -6,7 +6,7 @@ import path from 'node:path';
 import { start, calcPrice } from './server.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'musor-'));
-const app = start({ port: 0, dataDir: dir, devCode: '1234', adminToken: 'adm', enabledTypes: 'carry_out,bulky', noTimer: true, autoConfirmHours: 24 });
+const app = start({ port: 0, dataDir: dir, devCode: '1234', adminToken: 'adm', enabledTypes: 'carry_out,household,bulky,construction', noTimer: true, autoConfirmHours: 24 });
 await new Promise((r) => (app.server.listening ? r() : app.server.once('listening', r)));
 const BASE = `http://localhost:${app.server.address().port}`;
 const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(400, 1)]).toString('base64');
@@ -53,7 +53,7 @@ await t('роли разделены', async () => {
   await fail(403, 'GET', '/orders/nearby', { token: C });
 });
 await t('недоступный тип заявки отклоняется', async () => {
-  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ waste_type: 'construction' }) });
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ waste_type: 'not_a_service' }) });
 });
 await t('фотографии для заявки необязательны', async () => {
   const noPhotoOrder = await ok('POST', '/orders', { token: C, body: orderBody({ photos: [] }) });
@@ -65,11 +65,11 @@ let order;
 await t('создание заявки → ожидает оплаты', async () => {
   order = await ok('POST', '/orders', { token: C, body: orderBody() });
   assert.equal(order.status, 'awaiting_payment');
-  assert.equal(order.price, 52000);
+  assert.equal(order.price, 9000);
   assert.ok(order.pay_url);
   assert.deepEqual(order.actions, ['pay', 'cancel']);
 });
-await t('исполнитель видит неоплаченную заявку для торга, но не может её принять', async () => {
+await t('исполнитель видит неоплаченную заявку для торга', async () => {
   await ok('POST', '/me', { token: W, body: { home_district: 'nevsky' } });
   const pendingFeed = await ok('GET', '/orders/nearby', { token: W });
   assert.equal(pendingFeed.length, 1, 'исполнитель видит неоплаченную заявку для предложения цены');
@@ -83,17 +83,16 @@ await t('демо-оплата открывает заявку, повторна
   await ok('POST', new URL(order.pay_url).pathname + '/confirm');
   assert.equal((await ok('GET', `/orders/${order.id}`, { token: C })).status, 'open');
 });
-await t('непроверенный исполнитель не может принять', async () => {
+await t('исполнитель может принимать заявки без ИНН и юридической проверки', async () => {
   const list = await ok('GET', '/orders/nearby', { token: W });
   assert.equal(list.length, 1);
   assert.equal(list[0].address, undefined, 'адрес скрыт до принятия');
-  await fail(403, 'POST', `/orders/${order.id}/accept`, { token: W });
 });
-await t('админ проверяет исполнителей (нужны тип и ИНН)', async () => {
+await t('статус профиля не требует ИНН', async () => {
   await fail(403, 'GET', '/admin/contractors');
-  await fail(400, 'POST', `/admin/contractors/${worker.user.id}/verify`, { admin: 'adm' });
-  await ok('POST', '/me', { token: W, body: { legal_type: 'npd', inn: '123456789012' } });
-  await ok('POST', '/me', { token: W2, body: { legal_type: 'npd', inn: '210987654321' } });
+  await ok('POST', `/admin/contractors/${worker.user.id}/verify`, { admin: 'adm' });
+  await ok('POST', '/me', { token: W, body: { legal_type: 'individual' } });
+  await ok('POST', '/me', { token: W2, body: { legal_type: 'company' } });
   await ok('POST', `/admin/contractors/${worker.user.id}/verify`, { admin: 'adm' });
   await ok('POST', `/admin/contractors/${worker2.user.id}/verify`, { admin: 'adm' });
 });
@@ -138,7 +137,7 @@ await t('подтверждение → выплата с комиссией 15%
   assert.equal(o.status, 'paid_out');
   const p = app.db.prepare('SELECT * FROM payouts WHERE order_id = ?').all(order.id);
   assert.equal(p.length, 1);
-  assert.equal(p[0].amount, 52000 - Math.floor((52000 * 15) / 100));
+  assert.equal(p[0].amount, 9000 - Math.floor((9000 * 15) / 100));
   await fail(409, 'POST', `/orders/${order.id}/confirm`, { token: C });
 });
 await t('отзыв обновляет рейтинг, дубль игнорируется', async () => {
@@ -162,9 +161,9 @@ await t('отмена после принятия: штраф 20% исполни
   await ok('POST', `/orders/${o.id}/accept`, { token: W });
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
   const pay = app.db.prepare('SELECT * FROM payouts WHERE order_id = ?').get(o.id);
-  const fee = Math.floor(52000 * 0.2);
+  const fee = Math.floor(9000 * 0.2);
   assert.equal(pay.amount, fee - Math.floor((fee * 15) / 100));
-  assert.equal(app.db.prepare('SELECT refund FROM payments WHERE order_id = ?').get(o.id).refund, 52000 - fee);
+  assert.equal(app.db.prepare('SELECT refund FROM payments WHERE order_id = ?').get(o.id).refund, 9000 - fee);
 });
 await t('отказ исполнителя возвращает заявку в ленту и даёт штрафной балл', async () => {
   const o = await ok('POST', '/orders', { token: C, body: orderBody() });
@@ -175,16 +174,12 @@ await t('отказ исполнителя возвращает заявку в 
   assert.equal(app.db.prepare('SELECT penalty FROM contractors WHERE user_id = ?').get(worker2.user.id).penalty, 1);
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
 });
-await t('лицензируемые типы: нужен ИП/ООО с лицензией', async () => {
+await t('все типы заявок доступны физлицам и компаниям без ИНН', async () => {
   const o = await ok('POST', '/orders', { token: C, body: orderBody({ waste_type: 'bulky' }) });
   await ok('POST', new URL(o.pay_url).pathname + '/confirm');
-  assert.equal((await ok('GET', '/orders/nearby', { token: W })).filter((x) => x.id === o.id).length, 0, 'самозанятый не видит');
-  await fail(403, 'POST', `/orders/${o.id}/accept`, { token: W });
-  await ok('POST', '/me', { token: W, body: { legal_type: 'ip', inn: '123456789012', waste_license: '078 №123' } });
-  await fail(403, 'POST', `/orders/${o.id}/accept`, { token: W }); // после смены данных — повторная проверка
-  await ok('POST', `/admin/contractors/${worker.user.id}/verify`, { admin: 'adm' });
-  assert.equal((await ok('GET', '/orders/nearby', { token: W })).filter((x) => x.id === o.id).length, 1);
+  assert.equal((await ok('GET', '/orders/nearby', { token: W })).filter((x) => x.id === o.id).length, 1, 'физлицо видит вывоз');
   await ok('POST', `/orders/${o.id}/accept`, { token: W });
+  assert.equal((await ok('GET', '/orders/nearby', { token: W })).filter((x) => x.id === o.id).length, 0, 'принятая заявка уходит из общей ленты');
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
 });
 await t('спор → админ решает (возврат)', async () => {
@@ -215,9 +210,9 @@ await t('автоподтверждение через 24 часа', async () =>
   app.tick();
   assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'paid_out');
 });
-await t('/config отдаёт только включённые типы и районы СПб', async () => {
+await t('/config отдаёт все четыре типа работ и районы СПб', async () => {
   const c = await ok('GET', '/config');
-  assert.deepEqual(c.types.map((x) => x.id), ['carry_out', 'bulky']);
+  assert.deepEqual(c.types.map((x) => x.id), ['carry_out', 'household', 'bulky', 'construction']);
   assert.equal(c.districts.length, 18);
 });
 
@@ -228,6 +223,7 @@ await t('точка на карте: проверка границ и прива
   assert.equal(o.lat, 59.9343);
   assert.equal(o.lng, 30.3351);
   await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+  await ok('POST', '/me', { token: W, body: { home_districts: [] } });
   const feed = (await ok('GET', '/orders/nearby', { token: W })).find((x) => x.id === o.id);
   assert.ok(feed, 'заявка в ленте');
   assert.equal(feed.lat, undefined, 'точная точка скрыта до принятия');
@@ -237,6 +233,14 @@ await t('точка на карте: проверка границ и прива
   const taken = await ok('POST', `/orders/${o.id}/accept`, { token: W });
   assert.equal(taken.lat, 59.9343, 'после принятия точная точка видна');
   assert.equal(taken.approx_lat, undefined);
+  await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+});
+await t('район заявки определяется по точке без обязательного выбора района', async () => {
+  const body = orderBody({ lat: 59.9343, lng: 30.3351 });
+  delete body.district;
+  const o = await ok('POST', '/orders', { token: C, body });
+  assert.ok(o.district_name);
+  assert.equal(o.lat, 59.9343);
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
 });
 await t('без точки используется центр района (обратная совместимость)', async () => {
@@ -286,6 +290,20 @@ await t('/config отдаёт границы и центр города для �
 });
 
 
+await t('объём пакетов и часовой интервал сохраняются', async () => {
+  const start = Math.floor(Date.now() / 1000) + 7200;
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ volume: 'bag:3', price: 90, scheduled_at: start, scheduled_until: start + 3600, photos: [] }) });
+  assert.equal(o.volume, 'bag:3');
+  assert.match(o.volume_label, /3 пакет/);
+  assert.equal(o.scheduled_until, start + 3600);
+  await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ volume: 'bigbag:31' }) });
+  await fail(400, 'POST', '/orders', { token: C, body: orderBody({ price: 90001 }) });
+});
+await t('профиль хранит несколько районов работы', async () => {
+  const p = await ok('POST', '/me', { token: W, body: { legal_type: 'individual', home_districts: ['nevsky', 'primorsky'] } });
+  assert.deepEqual(p.profile.home_districts, ['nevsky', 'primorsky']);
+});
 await t('минимальная цена, торг, чат и скрытие из истории', async () => {
   await fail(400, 'POST', '/orders', { token: C, body: orderBody({ price: 89 }) });
   const o = await ok('POST', '/orders', { token: C, body: orderBody({ price: 90, photos: [] }) });

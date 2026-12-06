@@ -146,14 +146,17 @@ class CreateOrderScreen extends StatefulWidget {
 class _CreateOrderScreenState extends State<CreateOrderScreen> {
   final cfg = Api.instance.config!;
   String? _type;
-  String _volume = 'm';
-  String? _district;
+  String _volumeKind = 'bag';
+  int _volumeCount = 1;
   final _address = TextEditingController();
   final _comment = TextEditingController();
   final _floor = TextEditingController(text: '1');
   final _priceController = TextEditingController();
   bool _elevator = true;
-  DateTime? _when;
+  DateTime? _date;
+  int? _fromHour;
+  int? _toHour;
+  int _priceValue = 90;
   LatLng? _point;
   final List<Uint8List> _photos = [];
   bool _busy = false;
@@ -163,7 +166,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     super.initState();
     final types = (cfg['types'] as List<dynamic>);
     if (types.isNotEmpty) _type = (types.first as Map<String, dynamic>)['id'] as String;
-    _priceController.text = '${((_price ?? 9000) / 100).round()}';
+    _priceController.text = '90';
   }
 
   @override
@@ -175,30 +178,12 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     super.dispose();
   }
 
-  int? get _price {
-    if (_type == null) {
-      return null;
-    }
-    final tariff = cfg['tariff'] as Map<String, dynamic>;
-    final base = (tariff[_type] as Map<String, dynamic>?)?[_volume];
-    if (base == null) {
-      return null;
-    }
-    final floor = int.tryParse(_floor.text) ?? 1;
-    final per = cfg['floor_surcharge'] as int;
-    final int extra = _elevator ? 0 : (floor - 1).clamp(0, 10).toInt() * per;
-    return (base as int) + extra;
-  }
 
   Future<void> _pickPoint() async {
-    if (_district == null) {
-      toast(context, 'Сначала выберите район');
-      return;
-    }
     final p = await Navigator.push<LatLng>(
       context,
       MaterialPageRoute(
-        builder: (_) => PickPointScreen(initialCenter: districtCenter(cfg, _district), initialPoint: _point),
+        builder: (_) => PickPointScreen(initialCenter: districtCenter(cfg, null), initialPoint: _point),
       ),
     );
     if (p != null && mounted) {
@@ -211,20 +196,16 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
 
   Future<void> _pickWhen() async {
     final now = DateTime.now();
-    final d = await showDatePicker(
-      context: context,
-      initialDate: now,
-      firstDate: now,
-      lastDate: now.add(const Duration(days: 60)),
-    );
-    if (d == null || !mounted) {
-      return;
-    }
-    final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 2))));
-    if (t == null) {
-      return;
-    }
-    setState(() => _when = DateTime(d.year, d.month, d.day, t.hour, t.minute));
+    final d = await showDatePicker(context: context, initialDate: _date ?? now, firstDate: now, lastDate: now.add(const Duration(days: 60)));
+    if (d == null || !mounted) return;
+    final start = await showTimePicker(context: context, initialTime: TimeOfDay(hour: (now.hour + 1).clamp(0, 23).toInt(), minute: 0), helpText: 'Время начала (С)');
+    if (start == null || !mounted) return;
+    final finish = await showTimePicker(context: context, initialTime: TimeOfDay(hour: (start.hour + 1).clamp(0, 23).toInt(), minute: 0), helpText: 'Время окончания (До)');
+    if (finish == null) return;
+    if (finish.hour <= start.hour) { toast(context, 'Время «До» должно быть позже времени «С»'); return; }
+    final startAt = DateTime(d.year, d.month, d.day, start.hour);
+    if (startAt.isBefore(now)) { toast(context, 'Время начала должно быть в будущем'); return; }
+    setState(() { _date = d; _fromHour = start.hour; _toHour = finish.hour; });
   }
 
   Future<void> _addPhoto(ImageSource source) async {
@@ -253,11 +234,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   }
 
   Future<void> _submit() async {
-    if (_district == null) {
-      toast(context, 'Выберите район');
-      return;
-    }
-    if (_address.text.trim().length < 5 || !RegExp(r'[А-Яа-яЁёA-Za-z]').hasMatch(_address.text) || !RegExp(r'\d').hasMatch(_address.text)) {
+    if (_address.text.trim().length < 5 || !RegExp(r'[А-Яа-яЁёA-Za-z]').hasMatch(_address.text)) {
       toast(context, 'Выберите точку на карте: адрес будет определён автоматически');
       return;
     }
@@ -265,24 +242,21 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
       toast(context, 'Укажите точку на карте');
       return;
     }
-    if (_when == null) {
-      toast(context, 'Выберите дату и время');
-      return;
-    }
+    if (_date == null || _fromHour == null || _toHour == null) { toast(context, 'Выберите интервал времени «С — До»'); return; }
     final chosenPrice = int.tryParse(_priceController.text.trim());
-    if (chosenPrice == null || chosenPrice < 90) { toast(context, 'Стоимость должна быть не менее 90 рублей'); return; }
+    if (chosenPrice == null || chosenPrice < 90 || chosenPrice > 90000) { toast(context, 'Стоимость должна быть от 90 до 90 000 рублей'); return; }
     setState(() => _busy = true);
     try {
       final o = await Api.instance.createOrder({
         'waste_type': _type,
-        'volume': _volume,
-        'district': _district,
+        'volume': '$_volumeKind:$_volumeCount',
         'address': _address.text.trim(),
         'lat': _point!.latitude,
         'lng': _point!.longitude,
         'floor': int.tryParse(_floor.text) ?? 1,
         'elevator': _elevator,
-        'scheduled_at': _when!.millisecondsSinceEpoch ~/ 1000,
+        'scheduled_at': DateTime(_date!.year, _date!.month, _date!.day, _fromHour!).millisecondsSinceEpoch ~/ 1000,
+        'scheduled_until': DateTime(_date!.year, _date!.month, _date!.day, _toHour!).millisecondsSinceEpoch ~/ 1000,
         'comment': _comment.text.trim(),
         'price': chosenPrice,
         'photos': _photos.map((b) => base64Encode(b)).toList(),
@@ -309,13 +283,12 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   @override
   Widget build(BuildContext context) {
     final types = (cfg['types'] as List<dynamic>).map((e) => e as Map<String, dynamic>).toList();
-    final volumes = (cfg['volumes'] as List<dynamic>).map((e) => e as Map<String, dynamic>).toList();
-    final districts = (cfg['districts'] as List<dynamic>).map((e) => e as Map<String, dynamic>).toList();
-    final price = _price;
+    final volumeLitres = _volumeCount * (_volumeKind == 'bag' ? 50 : 200);
+    final volumeM3 = volumeLitres / 1000;
     return Scaffold(
       appBar: AppBar(title: const Text('Новая заявка')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(10),
         children: [
           if (!Api.instance.isOnline) Container(width: double.infinity, padding: const EdgeInsets.all(10), margin: const EdgeInsets.only(bottom: 14), decoration: BoxDecoration(color: Colors.orange.shade100, borderRadius: BorderRadius.circular(10)), child: const Text('Нет подключения к интернету. Заявка сохранится на телефоне и будет опубликована после восстановления соединения. Адрес будет проверен при отправке.', textAlign: TextAlign.center)),
           PickerField(
@@ -324,28 +297,22 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
             items: types.map((t) => MapEntry(t['id'] as String, t['label'] as String)).toList(),
             onChanged: (v) => setState(() => _type = v),
           ),
-          const SizedBox(height: 14),
-          PickerField(
-            label: 'Объём',
-            value: _volume,
-            items: volumes.map((t) => MapEntry(t['id'] as String, t['label'] as String)).toList(),
-            onChanged: (v) => setState(() => _volume = v ?? 'm'),
-          ),
-          const SizedBox(height: 14),
-          PickerField(
-            label: 'Район Санкт-Петербурга',
-            value: _district,
-            items: districts.map((t) => MapEntry(t['id'] as String, t['name'] as String)).toList(),
-            onChanged: (v) => setState(() => _district = v),
-          ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
+          const Text('Объём', style: TextStyle(fontWeight: FontWeight.w600)),
+          SegmentedButton<String>(segments: const [ButtonSegment(value: 'bag', label: Text('Пакет')), ButtonSegment(value: 'bigbag', label: Text('Большой мешок'))], selected: {_volumeKind}, onSelectionChanged: (v) => setState(() { _volumeKind = v.first; _volumeCount = 1; }), showSelectedIcon: false),
+          Text(_volumeKind == 'bag' ? '1 пакет — до 50 л (0,05 м³)' : '1 большой мешок — до 200 л (0,2 м³)', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          Wrap(spacing: 6, children: [for (final n in [1,2,3]) ChoiceChip(label: Text('$n ${_volumeKind == 'bag' ? (n == 1 ? 'пакет' : 'пакета') : (n == 1 ? 'мешок' : 'мешка')}'), selected: _volumeCount == n, onSelected: (_) => setState(() => _volumeCount = n))]),
+          Row(children: [const Text('Количество'), const Spacer(), Text('$_volumeCount шт. · $volumeLitres л')]),
+          Slider(value: _volumeCount.toDouble(), min: 1, max: 30, divisions: 29, label: '$_volumeCount', onChanged: (v) => setState(() => _volumeCount = v.round())),
+          Text('Общий объём: ${volumeM3.toStringAsFixed(2).replaceAll('.', ',')} м³', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          const SizedBox(height: 6),
           TextField(
             controller: _address,
             decoration: const InputDecoration(labelText: 'Адрес (автоматически с карты)', hintText: 'Сначала выберите точку на карте', border: OutlineInputBorder()),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
           MapPickField(point: _point, onTap: _pickPoint),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
           Row(
             children: [
               Expanded(
@@ -353,6 +320,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
                   controller: _floor,
                   keyboardType: TextInputType.number,
                   onChanged: (_) => setState(() {}),
+                  onTap: () => _floor.selection = TextSelection(baseOffset: 0, extentOffset: _floor.text.length),
                   decoration: const InputDecoration(labelText: 'Этаж', border: OutlineInputBorder()),
                 ),
               ),
@@ -371,18 +339,16 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
           OutlinedButton.icon(
             onPressed: _pickWhen,
             icon: const Icon(Icons.schedule),
-            label: Text(_when == null
-                ? 'Выбрать дату и время'
-                : '${two(_when!.day)}.${two(_when!.month)}.${_when!.year}  ${two(_when!.hour)}:${two(_when!.minute)}'),
+            label: Text(_date == null ? 'Время: выбрать интервал С — До' : '${two(_date!.day)}.${two(_date!.month)}.${_date!.year}  ${two(_fromHour!)}:00 — ${two(_toHour!)}:00'),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
           TextField(
             controller: _comment,
             maxLines: 2,
             decoration: const InputDecoration(
                 labelText: 'Комментарий', hintText: 'Домофон, куда выносить…', border: OutlineInputBorder()),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
           const Text('Фото мусора (необязательно)', style: TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           Wrap(
@@ -418,8 +384,9 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 20),
-          TextField(controller: _priceController, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Ваша цена (руб.)', helperText: 'Не менее 90 рублей', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: _priceController, keyboardType: TextInputType.number, onChanged: (v) { final n = int.tryParse(v); if (n != null) setState(() => _priceValue = n.clamp(90, 90000).toInt()); }, decoration: const InputDecoration(labelText: 'Ваша цена (руб.)', helperText: 'От 90 до 90 000 ₽', border: OutlineInputBorder())),
+          Slider(value: _priceValue.toDouble(), min: 90, max: 90000, divisions: 999, label: '$_priceValue ₽', onChanged: (v) { setState(() { _priceValue = v.round(); _priceController.text = '$_priceValue'; _priceController.selection = TextSelection.collapsed(offset: _priceController.text.length); }); }),
           const SizedBox(height: 4),
           const Text('Деньги удерживаются до подтверждения выполнения.', style: TextStyle(fontSize: 12)),
           const SizedBox(height: 12),

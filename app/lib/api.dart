@@ -5,6 +5,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String kApiUrl = String.fromEnvironment('API_URL', defaultValue: 'http://10.0.2.2:3000');
 
+String _offlineVolumeLabel(String raw) {
+  final parts = raw.split(':');
+  if (parts.length == 2) {
+    final count = int.tryParse(parts[1]);
+    if (count != null && count >= 1 && count <= 30) {
+      if (parts[0] == 'bag') return '$count пакет(ов), до ${(count * 0.05).toStringAsFixed(2).replaceAll('.', ',')} м³';
+      if (parts[0] == 'bigbag') return '$count × большой мешок, до ${(count * 0.2).toStringAsFixed(1).replaceAll('.', ',')} м³';
+    }
+  }
+  return raw;
+}
+
+
 class ApiException implements Exception {
   final String message;
   ApiException(this.message);
@@ -96,9 +109,9 @@ class Api {
       {'id':'primorsky','name':'Приморский','lat':60.010,'lng':30.250}, {'id':'pushkinsky','name':'Пушкинский','lat':59.720,'lng':30.420},
       {'id':'frunzensky','name':'Фрунзенский','lat':59.870,'lng':30.380}, {'id':'tsentralny','name':'Центральный','lat':59.935,'lng':30.360},
     ],
-    'types': [{'id':'carry_out','label':'Вынос мусора (до контейнера)','licensed':false}],
-    'volumes': [{'id':'s','label':'Небольшой: до 3 пакетов (≈0,5 м³)'},{'id':'m','label':'Средний: до 8 пакетов (≈2 м³)'},{'id':'l','label':'Большой: до 15 пакетов (≈5 м³)'}],
-    'tariff': {'carry_out': {'s':25000,'m':40000,'l':65000}}, 'floor_surcharge':3000,
+    'types': [{'id':'carry_out','label':'Вынос мусора (до контейнера)','licensed':false},{'id':'household','label':'Вывоз бытового мусора','licensed':false},{'id':'bulky','label':'Вывоз крупногабарита','licensed':false},{'id':'construction','label':'Вывоз строительного мусора','licensed':false}],
+    'volumes': [{'id':'bag','label':'Пакет — до 50 л'},{'id':'bigbag','label':'Большой мешок — до 200 л'}],
+    'tariff': {'carry_out': {'bag':9000,'bigbag':9000}}, 'floor_surcharge':3000,
     'bounds': {'south':59.6,'north':60.25,'west':29.55,'east':30.85},
   };
   Future<void> sendCode(String phone) async { await _req('POST', '/auth/send', body: {'phone': phone}); }
@@ -178,7 +191,7 @@ class Api {
   Future<Map<String, dynamic>> order(String id) async {
     if (id.startsWith('local_')) {
       final rows = await _pending(); final r = rows.firstWhere((e) => e['id'] == id);
-      return {'id': id, 'status': 'offline_pending', 'waste_label': 'Заявка ожидает отправки', 'address': r['address'], 'comment': r['comment'], 'price': (r['price'] as num) * 100, 'scheduled_at': r['scheduled_at'], 'district_name': r['district'], 'floor': r['floor'], 'elevator': r['elevator'], 'volume_label': r['volume'], 'photos': [], 'actions': [], 'offline': true};
+      return {'id': id, 'status': 'offline_pending', 'waste_label': 'Заявка ожидает отправки', 'address': r['address'], 'comment': r['comment'], 'price': (r['price'] as num) * 100, 'scheduled_at': r['scheduled_at'], 'scheduled_until': r['scheduled_until'], 'district_name': r['district'] ?? 'Определён по карте', 'floor': r['floor'], 'elevator': r['elevator'], 'volume_label': _offlineVolumeLabel(r['volume'].toString()), 'photos': [], 'actions': [], 'offline': true};
     }
     try { return (await _req('GET', '/orders/$id')) as Map<String, dynamic>; }
     on ApiException {

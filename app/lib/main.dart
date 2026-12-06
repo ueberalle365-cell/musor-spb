@@ -20,7 +20,7 @@ class App extends StatelessWidget {
     return MaterialApp(
       title: 'TrashOut',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(colorSchemeSeed: const Color(0xFF2E7D32), useMaterial3: true),
+      theme: ThemeData(colorSchemeSeed: const Color(0xFF2E7D32), useMaterial3: true, visualDensity: VisualDensity.compact, inputDecorationTheme: const InputDecorationTheme(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8))),
       home: const Root(),
     );
   }
