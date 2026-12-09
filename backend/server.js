@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS orders (
   waste_type TEXT NOT NULL, volume TEXT NOT NULL, floor INTEGER NOT NULL, elevator INTEGER NOT NULL,
   district TEXT NOT NULL, address TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
   scheduled_at INTEGER NOT NULL, scheduled_until INTEGER, comment TEXT, price INTEGER NOT NULL, commission INTEGER NOT NULL,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, hidden_customer INTEGER NOT NULL DEFAULT 0, hidden_contractor INTEGER NOT NULL DEFAULT 0);
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, customer_confirmed_at INTEGER, payout_available_at INTEGER, hidden_customer INTEGER NOT NULL DEFAULT 0, hidden_contractor INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS orders_contractor ON orders(contractor_id);
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, order_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS payouts (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, contractor_id TEXT NOT NULL, amount INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, author_id TEXT NOT NULL, target_id TEXT NOT NULL, stars INTEGER NOT NULL, text TEXT, created_at INTEGER NOT NULL, UNIQUE(order_id, author_id));
 CREATE TABLE IF NOT EXISTS disputes (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, opened_by TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, resolution TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cancellation_settlements (order_id TEXT PRIMARY KEY, contractor_amount INTEGER NOT NULL, platform_amount INTEGER NOT NULL, refund_amount INTEGER NOT NULL, resolution_type TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS order_messages (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, sender_id TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS order_messages_order ON order_messages(order_id, created_at);
 CREATE TABLE IF NOT EXISTS order_offers (id TEXT PRIMARY KEY, order_id TEXT NOT NULL, contractor_id TEXT NOT NULL, price INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
@@ -145,16 +146,13 @@ export function start(opts = {}) {
     publicUrl: opts.publicUrl ?? env.PUBLIC_URL ?? '',
     devCode: opts.devCode ?? env.DEV_CODE ?? '',
     smsruApiId: opts.smsruApiId ?? env.SMSRU_API_ID ?? '',
-    commission: opts.commission ?? +(env.COMMISSION_PERCENT || 3),
+    commission: 3,
     enabledTypes: (opts.enabledTypes ?? 'carry_out,household,bulky,construction').split(',').map((s) => s.trim()),
-    autoConfirmHours: opts.autoConfirmHours ?? +(env.AUTO_CONFIRM_HOURS || 24),
     mockPayments: (opts.mockPayments ?? env.MOCK_PAYMENTS ?? '1') === '1',
     webhookSecret: opts.webhookSecret ?? env.WEBHOOK_SECRET ?? '',
     noTimer: opts.noTimer ?? false,
     validateAddresses: opts.validateAddresses ?? (opts.noTimer ? false : (env.VALIDATE_ADDRESSES ?? '1') === '1'),
     fcmServiceAccountJson: opts.fcmServiceAccountJson ?? env.FCM_SERVICE_ACCOUNT_JSON ?? '',
-    openaiApiKey: opts.openaiApiKey ?? env.OPENAI_API_KEY ?? '',
-    visionModel: opts.visionModel ?? env.OPENAI_VISION_MODEL ?? 'gpt-4o-mini',
   };
   const uploadsDir = path.join(cfg.dataDir, 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
@@ -165,6 +163,8 @@ export function start(opts = {}) {
   try { db.exec('ALTER TABLE orders ADD COLUMN hidden_contractor INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE orders ADD COLUMN client_ref TEXT'); } catch {}
   try { db.exec('ALTER TABLE orders ADD COLUMN scheduled_until INTEGER'); } catch {}
+  try { db.exec('ALTER TABLE orders ADD COLUMN customer_confirmed_at INTEGER'); } catch {}
+  try { db.exec('ALTER TABLE orders ADD COLUMN payout_available_at INTEGER'); } catch {}
   try { db.exec('ALTER TABLE photos ADD COLUMN similarity REAL'); } catch {}
   try { db.exec('ALTER TABLE photos ADD COLUMN is_duplicate INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE photos ADD COLUMN sha256 TEXT'); } catch {}
@@ -219,46 +219,6 @@ export function start(opts = {}) {
     if (order.contractor_id) void sendPush(order.contractor_id, title, body, { orderId: order.id });
   };
 
-  // Сравниваем два ракурса одной сцены через vision-модель. Результат — профилактическая подсказка,
-  // а не оценка виновности и не доказательство для разрешения спора.
-  async function analyzeArrivalScene(referenceBytes, arrivalBytes) {
-    if (!cfg.openaiApiKey) return { status: 'not_configured', sceneMatch: null, distinctView: null, note: 'ИИ-анализ не настроен' };
-    const dataUrl = (b) => { const mime = b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : 'image/jpeg'; return `data:${mime};base64,${b.toString('base64')}`; };
-    try {
-      const response = await fetch('https://api.openai.com/v1/responses', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.openaiApiKey}`, 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          model: cfg.visionModel,
-          store: false,
-          instructions: 'Ты проверяешь фотографии места вывоза мусора ДО начала работ. Сравни два снимка. Нужна одна и та же физическая сцена/обстановка, но второй снимок должен быть новым кадром, а не тем же изображением, повторно загруженным или просто пересохранённым. Учитывай перспективу, положение камеры, фон, стены, двери, пол, контейнеры и расположение предметов. Не требуй идентичного ракурса. Не делай выводов о виновности. Верни только JSON: {"same_scene": boolean, "distinct_capture": boolean, "confidence": number от 0 до 1, "note": короткое предупреждение на русском}. Если нельзя уверенно определить — confidence ниже 0.6 и note объясняет неопределённость.',
-          text: { format: { type: 'json_object' } },
-          input: [{ role: 'user', content: [
-            { type: 'input_text', text: 'Фото 1 — приложено заказчиком. Фото 2 — новый кадр исполнителя при прибытии. Проверь совпадение сцены и отличие кадра.' },
-            { type: 'input_image', image_url: dataUrl(referenceBytes), detail: 'high' },
-            { type: 'input_image', image_url: dataUrl(arrivalBytes), detail: 'high' },
-          ] }],
-        }),
-      });
-      if (!response.ok) throw new Error(`Vision API ${response.status}: ${(await response.text()).slice(0, 400)}`);
-      const payload = await response.json();
-      const textOutput = (payload.output || []).flatMap((item) => item.content || []).filter((c) => c.type === 'output_text').map((c) => c.text).join('\n');
-      const clean = textOutput.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-      const parsed = JSON.parse(clean);
-      const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0));
-      return {
-        status: 'completed',
-        sceneMatch: confidence >= 0.6 && typeof parsed.same_scene === 'boolean' ? parsed.same_scene : null,
-        distinctView: confidence >= 0.6 && typeof parsed.distinct_capture === 'boolean' ? parsed.distinct_capture : null,
-        confidence,
-        note: String(parsed.note || 'Сравнение выполнено').slice(0, 300),
-      };
-    } catch (error) {
-      console.error('Vision analysis unavailable:', error.message);
-      return { status: 'failed', sceneMatch: null, distinctView: null, note: 'Не удалось выполнить ИИ-сравнение; фото сохранено без оценки' };
-    }
-  }
 
   const server = http.createServer((req, res) => { handle(req, res); });
   const baseUrl = () => cfg.publicUrl || `http://localhost:${server.address().port}`;
@@ -412,15 +372,22 @@ export function start(opts = {}) {
       if (s === 'awaiting_payment') a.push('pay', 'cancel');
       else if (s === 'open') a.push('cancel');
       else if (['accepted', 'en_route', 'arrived'].includes(s)) a.push('cancel_fee');
-      else if (s === 'done') a.push('dispute');
+      else if (s === 'done') {
+        if (!o.customer_confirmed_at && o.done_at != null && now() <= o.done_at + 48 * 3600) a.push('confirm_completion', 'dispute');
+      }
     } else if (viewer.role === 'contractor') {
       if (s === 'open' && !o.contractor_id && o.customer_id !== viewer.id) a.push('accept');
       if (isContractor) {
         if (s === 'accepted') a.push('en_route', 'release');
         if (s === 'en_route') a.push('arrived', 'release');
         if (s === 'arrived') {
-          const hasArrival = !!one("SELECT 1 AS x FROM photos WHERE order_id=? AND kind='arrival'", o.id);
-          if (!hasArrival) a.push('add_arrival_photo'); else a.push('done');
+          a.push('done');
+          const beforeCount = one("SELECT COUNT(*) AS n FROM photos WHERE order_id=? AND kind='arrival'", o.id).n;
+          if (beforeCount < 5) a.push('add_arrival_photo');
+        }
+        if (s === 'done') {
+          const afterCount = one("SELECT COUNT(*) AS n FROM photos WHERE order_id=? AND kind='after'", o.id).n;
+          if (afterCount < 5) a.push('add_after_photo');
         }
       }
     }
@@ -436,6 +403,7 @@ export function start(opts = {}) {
       volume: o.volume, volume_label: (() => { const m = /^(bag|bigbag):(\d+)$/.exec(o.volume); if (m) { const n = Number(m[2]); return m[1] === 'bag' ? `${n} пакет(ов), до ${(n * 0.05).toFixed(2).replace('.', ',')} м³` : `${n} × большой мешок, до ${(n * 0.2).toFixed(1).replace('.', ',')} м³`; } return VOLUMES.find((v) => v.id === o.volume)?.label ?? ({ s: 'Старый объём: небольшой', m: 'Старый объём: средний', l: 'Старый объём: большой' })[o.volume] ?? o.volume; })(),
       floor: o.floor, elevator: !!o.elevator, district: o.district, district_name: d?.name ?? '',
       scheduled_at: o.scheduled_at, scheduled_until: o.scheduled_until, created_at: o.created_at,
+      done_at: o.done_at, customer_confirmed_at: o.customer_confirmed_at, payout_available_at: o.payout_available_at,
       photos: all('SELECT kind, file, similarity, is_duplicate, scene_match, distinct_view, vision_status, vision_note, vision_confidence FROM photos WHERE order_id = ? ORDER BY created_at', o.id).map((p) => ({ kind: p.kind, url: `${baseUrl()}/uploads/${p.file}`, similarity: p.similarity, is_duplicate: !!p.is_duplicate, scene_match: p.scene_match == null ? null : !!p.scene_match, distinct_view: p.distinct_view == null ? null : !!p.distinct_view, vision_status: p.vision_status, vision_note: p.vision_note, vision_confidence: p.vision_confidence })),
       actions: actionsFor(o, viewer, isCustomer, isContractor),
     };
@@ -736,20 +704,25 @@ export function start(opts = {}) {
     const to = body.status;
     if (!NEXT[to]) throw bad('Неверный статус');
     if (o.status !== NEXT[to]) throw new HttpError(409, 'Этот шаг сейчас недоступен. Обновите экран');
-    if (to === 'done' && !one("SELECT 1 AS x FROM photos WHERE order_id=? AND kind='arrival'", o.id)) throw new HttpError(409, 'Сначала сделайте фото при прибытии — до начала работ');
     tx(() => transition(o.id, NEXT[to], to, user.id, to === 'done' ? { done_at: now() } : {}));
-    if (to === 'done') notifyOrderParties(getOrder(o.id), 'Заказ завершён', 'Исполнитель отметил заказ выполненным.');
+    if (to === 'done') notifyOrderParties(getOrder(o.id), 'Заказ выполнен', 'Исполнитель отметил заказ выполненным. Фото до начала работ не является обязательным.');
     return shapeOrder(getOrder(o.id), user);
   });
   add('POST', '/orders/:id/photos', 'any', async ({ user, params, body }) => {
     const o = getOrder(params.id);
     const mine = o && (user.role === 'customer' ? o.customer_id === user.id : o.contractor_id === user.id);
     if (!mine) throw new HttpError(404, 'Заявка не найдена');
-    const kind = user.role === 'customer' ? 'before' : 'arrival';
-    if (kind === 'before' && !['awaiting_payment', 'open'].includes(o.status)) throw new HttpError(409, 'Фото заказчика уже нельзя менять');
-    if (kind === 'arrival' && o.status !== 'arrived') throw new HttpError(409, 'Фото прибытия доступно после отметки «Я на месте»');
-    if (kind === 'arrival' && one("SELECT 1 AS x FROM photos WHERE order_id=? AND kind='arrival'", o.id)) throw new HttpError(409, 'Фото прибытия уже загружено');
-    if (one('SELECT COUNT(*) AS n FROM photos WHERE order_id = ? AND kind = ?', o.id, kind).n >= 10) throw bad('Слишком много фото');
+    let kind;
+    if (user.role === 'customer') {
+      kind = 'before';
+      if (!['awaiting_payment', 'open'].includes(o.status)) throw new HttpError(409, 'Фото заказчика уже нельзя менять');
+    } else {
+      kind = String(body.kind || (o.status === 'done' ? 'after' : 'arrival'));
+      if (kind === 'arrival' && o.status !== 'arrived') throw new HttpError(409, 'Фото до начала работ доступно после отметки «Я на месте»');
+      if (kind === 'after' && o.status !== 'done') throw new HttpError(409, 'Фотоотчёт можно загрузить после нажатия «Выполнено»');
+      if (!['arrival', 'after'].includes(kind)) throw bad('Неверный тип фотографии');
+    }
+    if (one('SELECT COUNT(*) AS n FROM photos WHERE order_id = ? AND kind = ?', o.id, kind).n >= 5) throw bad('Можно загрузить не более 5 фотографий этого типа');
     const buf = Buffer.from(String(body.data || ''), 'base64');
     if (buf.length < 100 || buf.length > 8 * 1024 * 1024) throw bad('Недопустимый размер фото');
     const digest = crypto.createHash('sha256').update(buf).digest('hex');
@@ -762,16 +735,20 @@ export function start(opts = {}) {
           const referenceBytes = fs.readFileSync(referencePath);
           const referenceDigest = reference.sha256 || crypto.createHash('sha256').update(referenceBytes).digest('hex');
           if (digest === referenceDigest) throw bad('Это точная копия фотографии заказчика. Сделайте новый кадр с другого положения');
-          analysis = await analyzeArrivalScene(referenceBytes, buf);
-          if (analysis.status === 'completed' && analysis.confidence >= 0.6) {
-            if (analysis.distinctView === false) throw new HttpError(409, 'Похоже, загружен тот же кадр. Сделайте новое фото с другого положения');
-            if (analysis.sceneMatch === false) throw new HttpError(409, 'Фото не похоже на место из заявки. Проверьте адрес и сделайте снимок нужного места');
-          }
+          // Внешний платный ИИ-анализ отключён. Используется локальная оценка сходства,
+          // а совпадение SHA-256 точного файла отклоняется независимо от неё.
+          analysis = {
+            status: 'disabled',
+            sceneMatch: null,
+            distinctView: null,
+            note: 'Внешний ИИ-анализ отключён; доступна локальная оценка сходства фотографий',
+          };
         }
       }
     }
     const similarity = body.similarity == null ? null : Math.max(0, Math.min(100, Number(body.similarity)));
     savePhoto(o.id, kind, body.data, similarity, false, analysis);
+    if (kind === 'after') notifyOrderParties(getOrder(o.id), 'Заказ выполнен с фотоотчётом', 'Исполнитель добавил фотографии результата. Откройте заявку, чтобы посмотреть фотоотчёт.');
     return shapeOrder(getOrder(o.id), user);
   });
   add('POST', '/orders/:id/release', 'contractor', ({ user, params }) => {
@@ -786,7 +763,11 @@ export function start(opts = {}) {
   add('POST', '/orders/:id/confirm', 'customer', ({ user, params }) => {
     const o = getOrder(params.id);
     if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
-    settle(o.id, user.id);
+    if (o.status !== 'done') throw new HttpError(409, 'Подтвердить можно только выполненный заказ');
+    if (o.customer_confirmed_at) throw new HttpError(409, 'Вы уже подтвердили выполнение');
+    if (o.done_at == null || now() > o.done_at + 48 * 3600) throw new HttpError(409, 'Срок подтверждения или возражения уже завершён');
+    const confirmedAt = now();
+    run("UPDATE orders SET customer_confirmed_at=?, payout_available_at=?, updated_at=? WHERE id=? AND status='done' AND customer_confirmed_at IS NULL", confirmedAt, confirmedAt + 72 * 3600, confirmedAt, o.id);
     return shapeOrder(getOrder(o.id), user);
   });
   add('POST', '/orders/:id/cancel', 'customer', ({ user, params }) => {
@@ -800,10 +781,26 @@ export function start(opts = {}) {
         transition(o.id, 'open', 'cancelled', user.id);
         refund(o.id, o.price);
       } else if (['accepted', 'en_route', 'arrived'].includes(o.status)) {
-        const fee = Math.floor(o.price * 0.2); // штраф за отмену после принятия — 20%
-        transition(o.id, ['accepted', 'en_route', 'arrived'], 'cancelled', user.id);
-        run('INSERT INTO payouts(id, order_id, contractor_id, amount, kind, status, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, o.contractor_id, fee - takeCommission(fee), 'cancel_fee', 'paid', now());
-        refund(o.id, o.price - fee);
+        if (o.price >= 100000) {
+          // Для заказов от 1000 ₽ компенсацию определяет модератор индивидуально.
+          transition(o.id, ['accepted', 'en_route', 'arrived'], 'cancel_review', user.id);
+          notifyOrderParties(getOrder(o.id), 'Отмена на рассмотрении', 'Заказчик запросил отмену. Размер компенсации исполнителю определит модератор; минимум — 160 ₽.');
+        } else {
+          let contractorPercent, platformPercent;
+          if (o.price <= 20000) { contractorPercent = 80; platformPercent = 0; }
+          else if (o.price <= 40000) { contractorPercent = 60; platformPercent = 10; }
+          else if (o.price <= 60000) { contractorPercent = 50; platformPercent = 10; }
+          else if (o.price <= 80000) { contractorPercent = 40; platformPercent = 10; }
+          else { contractorPercent = 30; platformPercent = 10; }
+          const contractorAmount = Math.floor(o.price * contractorPercent / 100);
+          const platformAmount = Math.floor(o.price * platformPercent / 100);
+          const refundAmount = o.price - contractorAmount - platformAmount;
+          transition(o.id, ['accepted', 'en_route', 'arrived'], 'cancelled', user.id);
+          run('INSERT INTO payouts(id, order_id, contractor_id, amount, kind, status, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, o.contractor_id, contractorAmount, 'cancel_fee', 'paid', now());
+          run('INSERT INTO cancellation_settlements(order_id, contractor_amount, platform_amount, refund_amount, resolution_type, created_at) VALUES (?,?,?,?,?,?)', o.id, contractorAmount, platformAmount, refundAmount, 'automatic_scale', now());
+          refund(o.id, refundAmount);
+          notifyOrderParties(getOrder(o.id), 'Заявка отменена', `Компенсация исполнителю: ${contractorAmount} ₽. Возврат заказчику: ${refundAmount} ₽.`);
+        }
       } else throw new HttpError(409, 'Заявку в этом статусе отменить нельзя');
     });
     return shapeOrder(getOrder(o.id), user);
@@ -811,6 +808,7 @@ export function start(opts = {}) {
   add('POST', '/orders/:id/dispute', 'customer', ({ user, params, body }) => {
     const o = getOrder(params.id);
     if (!o || o.customer_id !== user.id) throw new HttpError(404, 'Заявка не найдена');
+    if (o.status !== 'done' || o.customer_confirmed_at || o.done_at == null || now() > o.done_at + 48 * 3600) throw new HttpError(409, 'Срок подачи возражения завершён или выполнение уже подтверждено');
     const reason = String(body.reason || '').trim();
     if (reason.length < 5) throw bad('Опишите, что не так (минимум 5 символов)');
     tx(() => {
@@ -878,6 +876,23 @@ export function start(opts = {}) {
     run('UPDATE contractors SET verified = ? WHERE user_id = ?', v, params.id);
     return { ok: true };
   });
+  add('GET', '/admin/cancellations', 'admin', () => all("SELECT o.id, o.price, o.status, o.customer_id, o.contractor_id, o.updated_at FROM orders o WHERE o.status = 'cancel_review' ORDER BY o.updated_at"));
+  add('POST', '/admin/cancellations/:id/resolve', 'admin', ({ params, body }) => {
+    const o = getOrder(params.id);
+    if (!o || o.status !== 'cancel_review') throw new HttpError(404, 'Заявка на отмену не найдена');
+    const compensationRub = Number(body.contractor_compensation);
+    const compensation = compensationRub * 100;
+    if (!Number.isInteger(compensationRub) || compensation < 16000 || compensation > o.price) throw bad('Компенсация должна быть целым числом от 160 ₽ до стоимости заказа');
+    const refundAmount = o.price - compensation;
+    tx(() => {
+      transition(o.id, 'cancel_review', 'cancelled', null);
+      run('INSERT INTO payouts(id, order_id, contractor_id, amount, kind, status, created_at) VALUES (?,?,?,?,?,?,?)', uid(), o.id, o.contractor_id, compensation, 'cancel_fee', 'paid', now());
+      run('INSERT INTO cancellation_settlements(order_id, contractor_amount, platform_amount, refund_amount, resolution_type, created_at) VALUES (?,?,?,?,?,?)', o.id, compensation, 0, refundAmount, 'moderator', now());
+      refund(o.id, refundAmount);
+    });
+    notifyOrderParties(getOrder(o.id), 'Отмена рассмотрена', `Модератор определил компенсацию исполнителю: ${compensation} ₽. Возврат заказчику: ${refundAmount} ₽.`);
+    return { ok: true, contractor_compensation: compensationRub, refund: refundAmount / 100 };
+  });
   add('GET', '/admin/disputes', 'admin', () => all("SELECT * FROM disputes WHERE status = 'open' ORDER BY created_at"));
   add('POST', '/admin/disputes/:id/resolve', 'admin', ({ params, body }) => {
     const d = one('SELECT * FROM disputes WHERE id = ?', params.id);
@@ -901,9 +916,18 @@ export function start(opts = {}) {
   // ---------- фоновые задачи ----------
   function tick() {
     const t = now();
-    // авто-подтверждение, если заказчик молчит
-    for (const o of all("SELECT id FROM orders WHERE status = 'done' AND done_at < ?", t - cfg.autoConfirmHours * 3600)) {
-      try { settle(o.id, null); } catch (e) { console.error('auto-confirm', e.message); }
+    // Если заказчик не ответил за 48 часов, начинается дополнительное ожидание 72 часа.
+    for (const o of all("SELECT id, done_at, customer_confirmed_at, payout_available_at FROM orders WHERE status = 'done'")) {
+      try {
+        if (o.payout_available_at == null && o.customer_confirmed_at != null) {
+          run('UPDATE orders SET payout_available_at=? WHERE id=? AND payout_available_at IS NULL', o.customer_confirmed_at + 72 * 3600, o.id);
+        } else if (o.payout_available_at == null && o.done_at != null && o.done_at + 48 * 3600 <= t) {
+          run('UPDATE orders SET payout_available_at=? WHERE id=? AND payout_available_at IS NULL', o.done_at + 120 * 3600, o.id);
+        }
+      } catch (e) { console.error('payout-schedule', e.message); }
+    }
+    for (const o of all("SELECT id FROM orders WHERE status = 'done' AND payout_available_at IS NOT NULL AND payout_available_at <= ?", t)) {
+      try { settle(o.id, null); } catch (e) { console.error('scheduled-payout', e.message); }
     }
     // неоплаченные заявки живут 30 минут
     for (const o of all("SELECT id FROM orders WHERE status = 'awaiting_payment' AND created_at < ?", t - 1800)) {

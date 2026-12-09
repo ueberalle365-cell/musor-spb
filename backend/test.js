@@ -6,7 +6,7 @@ import path from 'node:path';
 import { start, calcPrice } from './server.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'musor-'));
-const app = start({ port: 0, dataDir: dir, devCode: '1234', adminToken: 'adm', enabledTypes: 'carry_out,household,bulky,construction', noTimer: true, autoConfirmHours: 24 });
+const app = start({ port: 0, dataDir: dir, devCode: '1234', adminToken: 'adm', enabledTypes: 'carry_out,household,bulky,construction', noTimer: true });
 await new Promise((r) => (app.server.listening ? r() : app.server.once('listening', r)));
 const BASE = `http://localhost:${app.server.address().port}`;
 const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(400, 1)]).toString('base64');
@@ -134,15 +134,14 @@ await t('заказчик видит исполнителя', async () => {
   assert.equal(o.status, 'accepted');
   assert.ok(o.contractor.phone);
 });
-await t('фото прибытия обязательно до начала работ и завершения', async () => {
+await t('фото до начала работ необязательно, но может быть загружено до завершения', async () => {
   await fail(409, 'POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
   await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'en_route' } });
   await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'arrived' } });
-  await fail(409, 'POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
   await fail(400, 'POST', `/orders/${order.id}/photos`, { token: order.winnerToken, body: { data: jpeg } });
   const arrival = await ok('POST', `/orders/${order.id}/photos`, { token: order.winnerToken, body: { data: arrivalJpeg, similarity: 72.5 } });
   assert.ok(arrival.photos.some((p) => p.kind === 'arrival' && p.similarity === 72.5));
-  assert.ok(arrival.photos.some((p) => p.kind === 'arrival' && p.vision_status === 'not_configured'), 'без OpenAI ключа сервер честно помечает ИИ-проверку как ненастроенную');
+  assert.ok(arrival.photos.some((p) => p.kind === 'arrival' && p.vision_status === 'disabled'), 'внешний платный ИИ-анализ отключён' );
   const finished = await ok('POST', `/orders/${order.id}/status`, { token: order.winnerToken, body: { status: 'done' } });
   assert.equal(finished.status, 'done');
 });
@@ -155,7 +154,7 @@ await t('фото заказчика и прибытия доступны уча
   assert.ok(o.photos.some((p) => p.kind === 'before'));
   assert.ok(o.photos.some((p) => p.kind === 'arrival'));
   assert.equal(o.status, 'done');
-  assert.deepEqual(o.actions, ['dispute'], 'заказчик не должен подтверждать выполнение вручную или оставлять отзыв');
+  assert.deepEqual(o.actions, ['confirm_completion', 'dispute'], 'заказчик может подтвердить выполнение или открыть спор в течение 48 часов');
 });
 await t('фото доступно по ссылке', async () => {
   const o = await ok('GET', `/orders/${order.id}`, { token: C });
@@ -163,13 +162,20 @@ await t('фото доступно по ссылке', async () => {
   assert.equal(r.status, 200);
   assert.equal(r.headers.get('content-type'), 'image/jpeg');
 });
-await t('подтверждение → выплата с единственной комиссией 3%', async () => {
+await t('явное согласие заказчика запускает 72 часа ожидания до выплаты', async () => {
   const o = await ok('POST', `/orders/${order.id}/confirm`, { token: C });
-  assert.equal(o.status, 'paid_out');
+  assert.equal(o.status, 'done');
+  assert.ok(o.customer_confirmed_at);
+  assert.equal(o.payout_available_at, o.customer_confirmed_at + 72 * 3600);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM payouts WHERE order_id = ?').get(order.id).n, 0);
+  await fail(409, 'POST', `/orders/${order.id}/confirm`, { token: C });
+  await fail(409, 'POST', `/orders/${order.id}/dispute`, { token: C, body: { reason: 'Проверка после согласия' } });
+  app.db.prepare('UPDATE orders SET payout_available_at=? WHERE id=?').run(Math.floor(Date.now()/1000)-1, order.id);
+  app.tick();
+  assert.equal((await ok('GET', `/orders/${order.id}`, { token: C })).status, 'paid_out');
   const p = app.db.prepare('SELECT * FROM payouts WHERE order_id = ?').all(order.id);
   assert.equal(p.length, 1);
   assert.equal(p[0].amount, 9000 - Math.floor((9000 * 3) / 100));
-  await fail(409, 'POST', `/orders/${order.id}/confirm`, { token: C });
 });
 await t('отзыв обновляет рейтинг, дубль игнорируется', async () => {
   await ok('POST', `/orders/${order.id}/review`, { token: C, body: { stars: 4, text: 'Хорошо' } });
@@ -186,15 +192,44 @@ await t('отмена открытой заявки возвращает всю 
   const p = app.db.prepare('SELECT * FROM payments WHERE order_id = ?').get(o.id);
   assert.equal(p.refund, p.amount);
 });
-await t('отмена после принятия: обнаружен неутверждённый автоматический расчёт 20% (требует замены согласованной шкалой)', async () => {
-  const o = await ok('POST', '/orders', { token: C, body: orderBody() });
+await t('отмена после принятия до 200 ₽: 80% исполнителю, 0% TrashOut, остаток заказчику', async () => {
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ price: 90 }) });
   await ok('POST', new URL(o.pay_url).pathname + '/confirm');
   await ok('POST', `/orders/${o.id}/accept`, { token: W });
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
   const pay = app.db.prepare('SELECT * FROM payouts WHERE order_id = ?').get(o.id);
-  const fee = Math.floor(9000 * 0.2);
-  assert.equal(pay.amount, fee - Math.floor((fee * 3) / 100));
-  assert.equal(app.db.prepare('SELECT refund FROM payments WHERE order_id = ?').get(o.id).refund, 9000 - fee);
+  assert.equal(pay.amount, 7200);
+  const settlement = app.db.prepare('SELECT * FROM cancellation_settlements WHERE order_id = ?').get(o.id);
+  assert.equal(settlement.contractor_amount, 7200);
+  assert.equal(settlement.platform_amount, 0);
+  assert.equal(settlement.refund_amount, 1800);
+  assert.equal(app.db.prepare('SELECT refund FROM payments WHERE order_id = ?').get(o.id).refund, 1800);
+});
+await t('все диапазоны шкалы отмены до 1000 ₽ рассчитываются без дополнительной комиссии 3%', async () => {
+  for (const [price, contractorPercent, platformPercent] of [[200,80,0],[201,60,10],[400,60,10],[401,50,10],[600,50,10],[601,40,10],[800,40,10],[801,30,10],[999,30,10]]) {
+    const o = await ok('POST', '/orders', { token: C, body: orderBody({ price }) });
+    await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+    await ok('POST', `/orders/${o.id}/accept`, { token: W });
+    await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+    const row = app.db.prepare('SELECT * FROM cancellation_settlements WHERE order_id=?').get(o.id);
+    assert.equal(row.contractor_amount, Math.floor(price * 100 * contractorPercent / 100), `исполнитель, заказ ${price} ₽`);
+    assert.equal(row.platform_amount, Math.floor(price * 100 * platformPercent / 100), `TrashOut, заказ ${price} ₽`);
+    assert.equal(row.refund_amount, price * 100 - row.contractor_amount - row.platform_amount, `возврат, заказ ${price} ₽`);
+  }
+});
+await t('отмена заказа от 1000 ₽ ожидает индивидуального решения модератора', async () => {
+  const o = await ok('POST', '/orders', { token: C, body: orderBody({ price: 1000 }) });
+  await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+  await ok('POST', `/orders/${o.id}/accept`, { token: W2 });
+  const waiting = await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+  assert.equal(waiting.status, 'cancel_review');
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM payouts WHERE order_id = ?').get(o.id).n, 0);
+  const queue = await ok('GET', '/admin/cancellations', { admin: 'adm' });
+  assert.ok(queue.some((x) => x.id === o.id));
+  const result = await ok('POST', `/admin/cancellations/${o.id}/resolve`, { admin: 'adm', body: { contractor_compensation: 160 } });
+  assert.equal(result.contractor_compensation, 160);
+  assert.equal(result.refund, 840);
+  assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'cancelled');
 });
 await t('отказ исполнителя возвращает заявку в ленту и даёт штрафной балл', async () => {
   const o = await ok('POST', '/orders', { token: C, body: orderBody() });
@@ -212,6 +247,17 @@ await t('все типы заявок доступны физлицам и ко�
   await ok('POST', `/orders/${o.id}/accept`, { token: W });
   assert.equal((await ok('GET', '/orders/nearby', { token: W })).filter((x) => x.id === o.id).length, 0, 'принятая заявка уходит из общей ленты');
   await ok('POST', `/orders/${o.id}/cancel`, { token: C });
+});
+await t('исполнитель может завершить заказ без фото до начала работ', async () => {
+  const o = await ok('POST', '/orders', { token: C, body: orderBody() });
+  await ok('POST', new URL(o.pay_url).pathname + '/confirm');
+  await ok('POST', `/orders/${o.id}/accept`, { token: W2 });
+  for (const status of ['en_route', 'arrived']) await ok('POST', `/orders/${o.id}/status`, { token: W2, body: { status } });
+  const done = await ok('POST', `/orders/${o.id}/status`, { token: W2, body: { status: 'done' } });
+  assert.equal(done.status, 'done');
+  assert.equal(done.photos.some((p) => p.kind === 'arrival'), false);
+  const after = await ok('POST', `/orders/${o.id}/photos`, { token: W2, body: { data: arrivalJpeg, kind: 'after' } });
+  assert.ok(after.photos.some((p) => p.kind === 'after'));
 });
 await t('спор замораживает всю выплату исполнителю за заказ до решения (возврат)', async () => {
   const o = await ok('POST', '/orders', { token: C, body: orderBody() });
@@ -253,16 +299,20 @@ await t('решение спора в пользу исполнителя раз
   assert.equal(released.status, 'paid');
   assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'paid_out');
 });
-await t('автоподтверждение через 24 часа', async () => {
+await t('если заказчик молчит: 48 часов на возражение + следующие 72 часа до выплаты', async () => {
   const o = await ok('POST', '/orders', { token: C, body: orderBody() });
   await ok('POST', new URL(o.pay_url).pathname + '/confirm');
   await ok('POST', `/orders/${o.id}/accept`, { token: W2 });
   for (const s of ['en_route', 'arrived']) await ok('POST', `/orders/${o.id}/status`, { token: W2, body: { status: s } });
-  await ok('POST', `/orders/${o.id}/photos`, { token: W2, body: { data: arrivalJpeg } });
   await ok('POST', `/orders/${o.id}/status`, { token: W2, body: { status: 'done' } });
+  app.db.prepare('UPDATE orders SET done_at = ? WHERE id = ?').run(Math.floor(Date.now() / 1000) - 49 * 3600, o.id);
   app.tick();
-  assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'done', 'раньше срока не подтверждается');
-  app.db.prepare('UPDATE orders SET done_at = ? WHERE id = ?').run(Math.floor(Date.now() / 1000) - 25 * 3600, o.id);
+  assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'done', 'после 48 часов начинается дополнительное ожидание, выплата не происходит сразу');
+  const row = app.db.prepare('SELECT done_at, payout_available_at FROM orders WHERE id=?').get(o.id);
+  const scheduled = row.payout_available_at;
+  assert.equal(scheduled, row.done_at + 120 * 3600, 'после 48 часов ожидания идут следующие 72 часа');
+  assert.ok(scheduled > Math.floor(Date.now()/1000));
+  app.db.prepare('UPDATE orders SET payout_available_at = ? WHERE id = ?').run(Math.floor(Date.now() / 1000) - 1, o.id);
   app.tick();
   assert.equal((await ok('GET', `/orders/${o.id}`, { token: C })).status, 'paid_out');
 });

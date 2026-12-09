@@ -237,8 +237,8 @@ class Api {
 
   /// Отправляет новый кадр на сервер. Сервер проверяет точный дубликат и,
   /// если настроена vision-модель, сравнивает содержимое двух фотографий.
-  Future<void> uploadArrivalPhoto(String id, Uint8List bytes, List<dynamic> referencePhotos) async {
-    await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes)});
+  Future<void> uploadWorkPhoto(String id, Uint8List bytes, String kind) async {
+    await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes), 'kind': kind});
   }
   Future<List<Map<String, dynamic>>> messages(String id, {int? after}) async =>
       (await _req('GET', '/orders/$id/messages', query: after == null ? null : {'after': '$after'}) as List)
