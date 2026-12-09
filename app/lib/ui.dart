@@ -45,10 +45,9 @@ const Map<String, String> kStatusLabels = {
   'accepted': 'Исполнитель назначен',
   'en_route': 'Исполнитель в пути',
   'arrived': 'Исполнитель на месте',
-  'done': 'Выполнена · окно претензий',
+  'done': 'Ждёт подтверждения',
   'paid_out': 'Выполнена',
   'cancelled': 'Отменена',
-  'cancel_review': 'Отмена на рассмотрении',
   'disputed': 'Спор',
   'refunded': 'Возврат средств',
   'expired': 'Истекла',
@@ -67,7 +66,6 @@ Color statusColor(String s) {
     case 'disputed':
       return Colors.red;
     case 'done':
-    case 'cancel_review':
       return Colors.orange;
     default:
       return Colors.blue;

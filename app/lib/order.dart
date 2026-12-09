@@ -83,22 +83,18 @@ class _OrderScreenState extends State<OrderScreen> {
     }
   }
 
-  Future<void> _uploadWorkPhoto(String kind) async {
+  Future<void> _arrivalPhoto() async {
     try {
-      final source = await showModalBottomSheet<ImageSource>(
-        context: context,
-        builder: (ctx) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(leading: const Icon(Icons.camera_alt), title: const Text('Сделать фото'), onTap: () => Navigator.pop(ctx, ImageSource.camera)),
-          ListTile(leading: const Icon(Icons.photo_library), title: const Text('Выбрать из галереи'), onTap: () => Navigator.pop(ctx, ImageSource.gallery)),
-        ])),
-      );
-      if (source == null) return;
-      final x = await ImagePicker().pickImage(source: source, maxWidth: 1280, imageQuality: 70);
-      if (x == null) return;
+      final x = await ImagePicker().pickImage(source: ImageSource.camera, maxWidth: 1280, imageQuality: 70);
+      if (x == null) {
+        return;
+      }
       final bytes = await x.readAsBytes();
-      await _run(() => Api.instance.uploadWorkPhoto(widget.orderId, bytes, kind));
+      await _run(() => Api.instance.uploadArrivalPhoto(widget.orderId, bytes, _o?['photos'] as List<dynamic>? ?? const []));
     } catch (_) {
-      if (mounted) toast(context, 'Не удалось получить фото');
+      if (mounted) {
+        toast(context, 'Не удалось получить фото');
+      }
     }
   }
 
@@ -146,13 +142,8 @@ class _OrderScreenState extends State<OrderScreen> {
         }
         break;
       case 'cancel_fee':
-        final priceKop = (_o?['price'] as num?)?.toInt() ?? 0;
-        final priceRub = (priceKop / 100).round();
-        final contractorPercent = priceRub <= 200 ? 80 : priceRub <= 400 ? 60 : priceRub <= 600 ? 50 : priceRub <= 800 ? 40 : priceRub <= 999 ? 30 : 0;
-        final message = priceRub >= 1000
-            ? 'Заказ от 1 000 ₽. Размер компенсации исполнителю определит модератор индивидуально; минимум — 160 ₽.'
-            : 'Компенсация исполнителю: ${rub((priceKop * contractorPercent / 100).floor())} (${contractorPercent}%). Возврат заказчику: ${rub(priceKop - (priceKop * contractorPercent / 100).floor() - (priceRub <= 200 ? 0 : (priceKop * 10 / 100).floor()))}. Удержание TrashOut по шкале отмены: ${priceRub <= 200 ? '0 ₽' : rub((priceKop * 10 / 100).floor())}.';
-        if (await askConfirm(context, 'Отменить заявку?', message)) {
+        if (await askConfirm(context, 'Отменить заявку?',
+            'Исполнитель уже назначен. Удерживается 20% стоимости, остальное вернётся.')) {
           await _run(() => api.cancel(id));
         }
         break;
@@ -172,20 +163,10 @@ class _OrderScreenState extends State<OrderScreen> {
         await _run(() => api.setStatus(id, 'arrived'));
         break;
       case 'done':
-        final hasBefore = (_o?['photos'] as List<dynamic>? ?? const []).any((p) => p is Map && p['kind'] == 'arrival');
-        if (!hasBefore && !await askConfirm(context, 'Завершить без фото до начала работ?', 'Фото до начала работ необязательно, но без него может быть сложнее доказать исходное состояние при споре. Продолжить?')) break;
         await _run(() => api.setStatus(id, 'done'));
         break;
       case 'add_arrival_photo':
-        await _uploadWorkPhoto('arrival');
-        break;
-      case 'add_after_photo':
-        await _uploadWorkPhoto('after');
-        break;
-      case 'confirm_completion':
-        if (await askConfirm(context, 'Подтвердить выполнение?', 'Если претензий нет, подтвердите заказ. После этого начнётся 72-часовой срок до доступности средств исполнителю.')) {
-          await _run(() => api.confirm(id));
-        }
+        await _arrivalPhoto();
         break;
       case 'release':
         if (await askConfirm(context, 'Отказаться от заявки?', 'Это даст штрафной балл.')) {
@@ -198,15 +179,13 @@ class _OrderScreenState extends State<OrderScreen> {
   static const Map<String, String> _labels = {
     'pay': 'Оплатить',
     'cancel': 'Отменить заявку',
-    'cancel_fee': 'Отменить заявку',
+    'cancel_fee': 'Отменить (штраф 20%)',
     'dispute': 'Есть проблема',
     'accept': 'Принять заявку',
     'en_route': 'Выехал',
     'arrived': 'Я на месте',
     'done': 'Работа завершена',
-    'add_arrival_photo': 'Добавить фото до начала работ (необязательно)',
-    'add_after_photo': 'Добавить фотоотчёт после выполнения',
-    'confirm_completion': 'Согласен, претензий нет',
+    'add_arrival_photo': 'Сделать фото до начала работ',
     'release': 'Отказаться',
   };
   static const Set<String> _secondary = {'cancel', 'cancel_fee', 'dispute', 'release'};
@@ -296,7 +275,7 @@ class _OrderScreenState extends State<OrderScreen> {
                     child: Image.network(photos[i]['url'] as String, width: 96, height: 84, fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => const SizedBox(width: 96, height: 84, child: Icon(Icons.broken_image))),
                   )),
-                  Text(photos[i]['kind'] == 'before' ? 'Фото заказчика' : photos[i]['kind'] == 'arrival' ? 'До начала работ' : photos[i]['kind'] == 'after' ? 'Фотоотчёт' : 'Фото', style: const TextStyle(fontSize: 12)),
+                  Text(photos[i]['kind'] == 'before' ? 'Фото заказчика' : photos[i]['kind'] == 'arrival' ? 'Прибытие · до работ' : 'Фото', style: const TextStyle(fontSize: 12)),
                   if (photos[i]['kind'] == 'arrival' && photos[i]['vision_status'] == 'completed') ...[
                     Text(
                       photos[i]['scene_match'] == true && photos[i]['distinct_view'] == true
@@ -327,10 +306,6 @@ class _OrderScreenState extends State<OrderScreen> {
           ),
         if (status == 'awaiting_payment')
           const Text('После оплаты вернитесь в приложение — статус обновится сам.', style: TextStyle(fontSize: 12)),
-        if (status == 'done' && o['customer_confirmed_at'] != null)
-          const Text('Вы подтвердили выполнение. Средства станут доступны исполнителю через 72 часа.', style: TextStyle(fontSize: 12)),
-        if (status == 'done' && o['customer_confirmed_at'] == null && o['done_at'] is int)
-          const Text('У вас есть 48 часов с момента завершения, чтобы подтвердить заказ или открыть спор. Если вы не ответите, затем начнётся дополнительное ожидание 72 часа.', style: TextStyle(fontSize: 12)),
       ],
     );
   }
