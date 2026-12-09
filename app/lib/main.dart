@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
 
 import 'api.dart';
 import 'contractor.dart';
 import 'customer.dart';
 import 'login.dart';
+import 'push_service.dart';
 import 'ui.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Api.instance.load();
+  await PushService.instance.initialize();
   runApp(const App());
 }
 
@@ -20,7 +23,9 @@ class App extends StatelessWidget {
     return MaterialApp(
       title: 'TrashOut',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(colorSchemeSeed: const Color(0xFF2E7D32), useMaterial3: true, visualDensity: VisualDensity.compact, inputDecorationTheme: const InputDecorationTheme(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8))),
+      scaffoldMessengerKey: trashOutMessengerKey,
+      navigatorKey: trashOutNavigatorKey,
+      theme: ThemeData(colorSchemeSeed: const Color(0xFF008C83), useMaterial3: true, visualDensity: VisualDensity.compact, inputDecorationTheme: const InputDecorationTheme(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8))),
       home: const Root(),
     );
   }
@@ -50,10 +55,12 @@ class _RootState extends State<Root> {
     } on ApiException {
       // Offline startup is supported: use cached config and profile where available.
     }
+    if (Api.instance.token != null) unawaited(PushService.instance.registerDevice());
     if (mounted) setState(() {});
   }
 
   void _refresh() {
+    if (Api.instance.token != null) unawaited(PushService.instance.registerDevice());
     if (mounted) {
       setState(() {});
     }

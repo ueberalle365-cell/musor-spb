@@ -55,7 +55,12 @@ class Api {
     }
   }
 
-  Future<void> logout() async { token = null; user = null; await _save(); }
+  Future<void> logout({bool revokeRemote = true}) async {
+    if (revokeRemote && token != null && isOnline) {
+      try { await _req('DELETE', '/auth/session'); } catch (_) { /* local logout must work offline */ }
+    }
+    token = null; user = null; await _save();
+  }
 
   Future<dynamic> _req(String method, String path,
       {Map<String, dynamic>? body, Map<String, String>? query}) async {
@@ -80,7 +85,7 @@ class Api {
     dynamic data;
     try { data = jsonDecode(utf8.decode(r.bodyBytes)); } catch (_) { data = null; }
     if (r.statusCode >= 400) {
-      if (r.statusCode == 401 && token != null) await logout();
+      if (r.statusCode == 401 && token != null) await logout(revokeRemote: false);
       final msg = (data is Map && data['error'] is String) ? data['error'] as String : 'Ошибка ${r.statusCode}';
       throw ApiException(msg);
     }
@@ -122,6 +127,13 @@ class Api {
   Future<void> refreshMe() async { user = (await _req('GET', '/me')) as Map<String, dynamic>; await _save(); }
   Future<void> switchRole(String role) async { user = (await _req('POST', '/me/role', body: {'role': role})) as Map<String, dynamic>; await _save(); }
   Future<void> updateProfile(Map<String, dynamic> data) async { user = (await _req('POST', '/me', body: data)) as Map<String, dynamic>; await _save(); }
+  Future<bool> registerPushToken(String pushToken, String platform) async {
+    final result = await _req('POST', '/devices/push-token', body: {'token': pushToken, 'platform': platform}) as Map<String, dynamic>;
+    return result['push_enabled'] == true;
+  }
+  Future<void> unregisterPushToken(String pushToken) async {
+    await _req('DELETE', '/devices/push-token', query: {'token': pushToken});
+  }
 
   Future<List<Map<String, dynamic>>> _pending() async {
     final p = await _prefs; final raw = p.getString('pending_orders');
@@ -222,7 +234,15 @@ class Api {
   Future<void> dispute(String id, String reason) async { await _req('POST', '/orders/$id/dispute', body: {'reason': reason}); }
   Future<void> review(String id, int stars, String text) async { await _req('POST', '/orders/$id/review', body: {'stars': stars, 'text': text}); }
   Future<void> uploadPhoto(String id, Uint8List bytes) async { await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes)}); }
-  Future<List<Map<String, dynamic>>> messages(String id) async => (await _req('GET', '/orders/$id/messages') as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+
+  /// Отправляет новый кадр на сервер. Сервер проверяет точный дубликат и,
+  /// если настроена vision-модель, сравнивает содержимое двух фотографий.
+  Future<void> uploadArrivalPhoto(String id, Uint8List bytes, List<dynamic> referencePhotos) async {
+    await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes)});
+  }
+  Future<List<Map<String, dynamic>>> messages(String id, {int? after}) async =>
+      (await _req('GET', '/orders/$id/messages', query: after == null ? null : {'after': '$after'}) as List)
+          .map((e) => Map<String, dynamic>.from(e as Map)).toList();
   Future<void> sendMessage(String id, String text) async { await _req('POST', '/orders/$id/messages', body: {'text': text}); }
   Future<void> offerPrice(String id, int rubles) async { await _req('POST', '/orders/$id/offer', body: {'price': rubles}); }
   Future<void> acceptOffer(String id, String offerId) async { await _req('POST', '/orders/$id/offer/$offerId/accept'); }

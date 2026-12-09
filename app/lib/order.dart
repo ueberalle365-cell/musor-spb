@@ -21,13 +21,14 @@ class _OrderScreenState extends State<OrderScreen> {
   Map<String, dynamic>? _o;
   String? _error;
   bool _busy = false;
+  bool _loading = false;
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 8), (_) => _load());
+    _timer = Timer.periodic(const Duration(seconds: 15), (_) => _load());
   }
 
   @override
@@ -37,6 +38,8 @@ class _OrderScreenState extends State<OrderScreen> {
   }
 
   Future<void> _load() async {
+    if (_loading) return;
+    _loading = true;
     try {
       final o = await Api.instance.order(widget.orderId);
       if (mounted) {
@@ -49,6 +52,8 @@ class _OrderScreenState extends State<OrderScreen> {
       if (mounted) {
         setState(() => _error = e.message);
       }
+    } finally {
+      _loading = false;
     }
   }
 
@@ -78,50 +83,14 @@ class _OrderScreenState extends State<OrderScreen> {
     }
   }
 
-  Future<void> _review() async {
-    var stars = 5;
-    final c = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Оцените работу'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  for (var i = 1; i <= 5; i++)
-                    IconButton(
-                      onPressed: () => setD(() => stars = i),
-                      icon: Icon(i <= stars ? Icons.star : Icons.star_border, color: Colors.amber, size: 32),
-                    ),
-                ],
-              ),
-              TextField(controller: c, maxLines: 2, decoration: const InputDecoration(hintText: 'Комментарий (необязательно)')),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Позже')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Отправить')),
-          ],
-        ),
-      ),
-    );
-    if (ok == true) {
-      await _run(() => Api.instance.review(widget.orderId, stars, c.text.trim()));
-    }
-  }
-
-  Future<void> _afterPhoto() async {
+  Future<void> _arrivalPhoto() async {
     try {
       final x = await ImagePicker().pickImage(source: ImageSource.camera, maxWidth: 1280, imageQuality: 70);
       if (x == null) {
         return;
       }
       final bytes = await x.readAsBytes();
-      await _run(() => Api.instance.uploadPhoto(widget.orderId, bytes));
+      await _run(() => Api.instance.uploadArrivalPhoto(widget.orderId, bytes, _o?['photos'] as List<dynamic>? ?? const []));
     } catch (_) {
       if (mounted) {
         toast(context, 'Не удалось получить фото');
@@ -178,20 +147,11 @@ class _OrderScreenState extends State<OrderScreen> {
           await _run(() => api.cancel(id));
         }
         break;
-      case 'confirm':
-        if (await askConfirm(context, 'Всё выполнено?', 'Деньги будут переведены исполнителю.')) {
-          await _run(() => api.confirm(id));
-          await _review();
-        }
-        break;
       case 'dispute':
         final reason = await askText(context, 'Что не так?', 'Например: вывезен не весь мусор');
         if (reason != null && reason.isNotEmpty) {
           await _run(() => api.dispute(id, reason));
         }
-        break;
-      case 'review':
-        await _review();
         break;
       case 'accept':
         await _run(() => api.accept(id));
@@ -205,8 +165,8 @@ class _OrderScreenState extends State<OrderScreen> {
       case 'done':
         await _run(() => api.setStatus(id, 'done'));
         break;
-      case 'add_after_photo':
-        await _afterPhoto();
+      case 'add_arrival_photo':
+        await _arrivalPhoto();
         break;
       case 'release':
         if (await askConfirm(context, 'Отказаться от заявки?', 'Это даст штрафной балл.')) {
@@ -220,17 +180,15 @@ class _OrderScreenState extends State<OrderScreen> {
     'pay': 'Оплатить',
     'cancel': 'Отменить заявку',
     'cancel_fee': 'Отменить (штраф 20%)',
-    'confirm': 'Подтвердить выполнение',
     'dispute': 'Есть проблема',
-    'review': 'Оставить отзыв',
     'accept': 'Принять заявку',
     'en_route': 'Выехал',
     'arrived': 'Я на месте',
     'done': 'Работа завершена',
-    'add_after_photo': 'Фото «после»',
+    'add_arrival_photo': 'Сделать фото до начала работ',
     'release': 'Отказаться',
   };
-  static const Set<String> _secondary = {'cancel', 'cancel_fee', 'dispute', 'release', 'add_after_photo', 'review'};
+  static const Set<String> _secondary = {'cancel', 'cancel_fee', 'dispute', 'release'};
 
   Widget _row(String k, String v) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
@@ -265,7 +223,6 @@ class _OrderScreenState extends State<OrderScreen> {
     final contractor = o['contractor'] as Map<String, dynamic>?;
     final exact = exactPoint(o);
     final approx = approxPoint(o);
-    final routeStatuses = ['accepted', 'en_route', 'arrived'];
     return ListView(
       padding: const EdgeInsets.all(10),
       children: [
@@ -299,19 +256,11 @@ class _OrderScreenState extends State<OrderScreen> {
               padding: EdgeInsets.only(top: 4),
               child: Text('Точное место и адрес откроются после принятия заявки.', style: TextStyle(fontSize: 12)),
             ),
-          if (exact != null && isContractor && routeStatuses.contains(status))
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: FilledButton.tonalIcon(
-                onPressed: () => showRouteSheet(context, exact),
-                icon: const Icon(Icons.directions),
-                label: const Text('Построить маршрут'),
-              ),
-            ),
         ],
         if (photos.isNotEmpty) ...[
           const SizedBox(height: 12),
           const Text('Фото', style: TextStyle(fontWeight: FontWeight.w600)),
+          const Text('Проверяется сходство структуры кадра и отсутствие повторного снимка. Это предварительная проверка, не ИИ-распознавание предметов.', style: TextStyle(fontSize: 11, color: Colors.black54)),
           const SizedBox(height: 8),
           SizedBox(
             height: 110,
@@ -326,7 +275,22 @@ class _OrderScreenState extends State<OrderScreen> {
                     child: Image.network(photos[i]['url'] as String, width: 96, height: 84, fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => const SizedBox(width: 96, height: 84, child: Icon(Icons.broken_image))),
                   )),
-                  Text(photos[i]['kind'] == 'before' ? 'до' : 'после', style: const TextStyle(fontSize: 12)),
+                  Text(photos[i]['kind'] == 'before' ? 'Фото заказчика' : photos[i]['kind'] == 'arrival' ? 'Прибытие · до работ' : 'Фото', style: const TextStyle(fontSize: 12)),
+                  if (photos[i]['kind'] == 'arrival' && photos[i]['vision_status'] == 'completed') ...[
+                    Text(
+                      photos[i]['scene_match'] == true && photos[i]['distinct_view'] == true
+                          ? 'ИИ-проверка: та же обстановка, новый кадр'
+                          : photos[i]['scene_match'] == false
+                              ? 'Внимание: обстановка отличается от фото заказчика'
+                              : photos[i]['distinct_view'] == false
+                                  ? 'Внимание: кадр может быть повтором исходного'
+                                  : 'ИИ не смог уверенно сравнить фотографии',
+                      style: TextStyle(fontSize: 11, color: (photos[i]['scene_match'] == true && photos[i]['distinct_view'] == true) ? Colors.green : Colors.deepOrange),
+                    ),
+                    if (photos[i]['vision_note'] is String && (photos[i]['vision_note'] as String).isNotEmpty)
+                      Text(photos[i]['vision_note'] as String, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                  ] else if (photos[i]['kind'] == 'arrival')
+                    const Text('ИИ-сравнение недоступно. Фото сохранено; проверка не выполнена.', style: TextStyle(fontSize: 11, color: Colors.deepOrange)),
                 ],
               ),
             ),

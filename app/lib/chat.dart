@@ -13,12 +13,29 @@ class _OrderChatScreenState extends State<OrderChatScreen> {
   List<Map<String, dynamic>> _messages = [];
   Timer? _timer;
   bool _busy = false;
+  bool _loading = false;
   String? _error;
-  @override void initState() { super.initState(); _load(); _timer = Timer.periodic(const Duration(seconds: 5), (_) => _load()); }
+  @override void initState() { super.initState(); _load(); _timer = Timer.periodic(const Duration(seconds: 10), (_) => _load()); }
   @override void dispose() { _timer?.cancel(); _text.dispose(); super.dispose(); }
   Future<void> _load() async {
-    try { final m = await Api.instance.messages(widget.orderId); if (mounted) setState(() { _messages = m; _error = null; }); }
+    if (_loading) return;
+    _loading = true;
+    try {
+      final after = _messages.isEmpty ? null : (((_messages.last['created_at'] as num).toInt()) - 1).clamp(0, 0x7fffffff).toInt();
+      final incoming = await Api.instance.messages(widget.orderId, after: after);
+      if (mounted) setState(() {
+        if (after == null) {
+          _messages = incoming;
+        } else {
+          final merged = <String, Map<String, dynamic>>{for (final m in _messages) m['id'] as String: m};
+          for (final m in incoming) { merged[m['id'] as String] = m; }
+          _messages = merged.values.toList();
+        }
+        _error = null;
+      });
+    }
     on ApiException catch (e) { if (mounted) setState(() => _error = e.message); }
+    finally { _loading = false; }
   }
   Future<void> _send() async {
     final text = _text.text.trim(); if (text.isEmpty || _busy) return;

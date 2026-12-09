@@ -6,7 +6,17 @@ import 'api.dart';
 class TrashOutLogo extends StatelessWidget {
   final double size;
   const TrashOutLogo({super.key, this.size = 64});
-  @override Widget build(BuildContext context) => Container(width: size, height: size, decoration: BoxDecoration(color: const Color(0xFF176B43), borderRadius: BorderRadius.circular(size * .28)), child: Stack(alignment: Alignment.center, children: [Icon(Icons.location_on_rounded, color: Colors.white, size: size * .72), Positioned(bottom: size * .22, child: Container(width: size * .22, height: size * .22, decoration: const BoxDecoration(color: Color(0xFFB7E4C7), shape: BoxShape.circle))) ]));
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(size * .18),
+        child: Image.asset(
+          'assets/trashout_launcher.png',
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+        ),
+      );
 }
 
 String rub(num kop) {
@@ -141,7 +151,7 @@ class RoleSwitchBar extends StatefulWidget implements PreferredSizeWidget {
   const RoleSwitchBar({super.key, required this.onChanged});
 
   @override
-  Size get preferredSize => const Size.fromHeight(56);
+  Size get preferredSize => const Size.fromHeight(44);
 
   @override
   State<RoleSwitchBar> createState() => _RoleSwitchBarState();

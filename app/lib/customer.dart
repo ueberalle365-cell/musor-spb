@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'push_service.dart';
 import 'map.dart';
 import 'order.dart';
 import 'ui.dart';
@@ -24,12 +25,16 @@ class _CustomerHomeState extends State<CustomerHome> {
   String? _error;
   Timer? _timer;
   bool _online = true;
+  bool _loading = false;
+  int _tab = 0;
+  bool _notificationsPrimed = false;
+  final Map<String, Map<String, dynamic>> _lastOrderState = {};
 
   @override
   void initState() {
     super.initState();
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 20), (_) async { await Api.instance.syncPendingOrders(); await Api.instance.syncPendingDeletes(); await _load(); if (mounted) setState(() => _online = Api.instance.isOnline); });
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) async { await Api.instance.syncPendingOrders(); await Api.instance.syncPendingDeletes(); await _load(); if (mounted) setState(() => _online = Api.instance.isOnline); });
   }
 
   @override
@@ -39,8 +44,27 @@ class _CustomerHomeState extends State<CustomerHome> {
   }
 
   Future<void> _load() async {
+    if (_loading) return;
+    _loading = true;
     try {
       final o = await Api.instance.myOrders();
+      if (_notificationsPrimed && mounted) {
+        for (final current in o) {
+          final id = current['id'] as String;
+          final previous = _lastOrderState[id];
+          if (previous == null) continue;
+          if (previous['price'] != current['price'] && current['price'] != null) {
+            toast(context, 'Изменилась цена по заявке «${current['waste_label']}»: ${rub(current['price'] as num)}');
+          }
+          if (previous['status'] != current['status'] && ['done', 'paid_out'].contains(current['status'])) {
+            toast(context, 'Заказ «${current['waste_label']}» завершён');
+          }
+        }
+      }
+      _lastOrderState
+        ..clear()
+        ..addEntries(o.map((item) => MapEntry(item['id'] as String, Map<String, dynamic>.from(item))));
+      _notificationsPrimed = true;
       if (mounted) {
         setState(() {
           _orders = o;
@@ -57,10 +81,13 @@ class _CustomerHomeState extends State<CustomerHome> {
         return;
       }
       setState(() { _error = e.message; _online = false; });
+    } finally {
+      _loading = false;
     }
   }
 
   Future<void> _logout() async {
+    await PushService.instance.unregisterDevice();
     await Api.instance.logout();
     widget.onChanged();
   }
@@ -75,25 +102,58 @@ class _CustomerHomeState extends State<CustomerHome> {
         context, MaterialPageRoute(builder: (_) => const CreateOrderScreen()));
     await _load();
     if (id != null && mounted) {
-      await _openOrder(id);
+      toast(context, 'Заявка создана. Дальше статус можно посмотреть в разделе «Мои работы».');
+      setState(() => _tab = 1);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final name = (Api.instance.user?['name'] as String?) ?? '';
     return Scaffold(
       appBar: AppBar(
-        title: Text(name.isEmpty ? 'TrashOut' : 'Здравствуйте, $name'),
-        actions: [IconButton(onPressed: _logout, icon: const Icon(Icons.logout), tooltip: 'Выйти')],
+        title: const Text('TrashOut'),
         bottom: RoleSwitchBar(onChanged: widget.onChanged),
       ),
-      floatingActionButton: FloatingActionButton.extended(
+      floatingActionButton: _tab == 1 ? FloatingActionButton.extended(
         onPressed: _create,
         icon: const Icon(Icons.add),
         label: const Text('Новая заявка'),
+      ) : null,
+      body: Column(children: [
+        if (!_online) const _OfflineBanner(),
+        Expanded(child: _tab == 2 ? _CustomerProfileTab(onLogout: _logout) : _tab == 0 ? _homeBody() : _body()),
+      ]),
+      bottomNavigationBar: NavigationBar(
+        height: 62,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        selectedIndex: _tab,
+        onDestinationSelected: (i) => setState(() => _tab = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.home_outlined), label: 'Дом'),
+          NavigationDestination(icon: Icon(Icons.work_outline), label: 'Мои работы'),
+          NavigationDestination(icon: Icon(Icons.person_outline), label: 'Профиль'),
+        ],
       ),
-      body: Column(children: [if (!_online) const _OfflineBanner(), Expanded(child: _body())]),
+    );
+  }
+
+  Widget _homeBody() {
+    final active = (_orders ?? <Map<String, dynamic>>[]).where((o) => !['paid_out','cancelled','expired','refunded'].contains(o['status'])).length;
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Нужна помощь с мусором?', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          const Text('Создайте заявку — исполнители поблизости увидят её на карте.'),
+          const SizedBox(height: 10),
+          FilledButton.icon(onPressed: _create, icon: const Icon(Icons.add), label: const Text('Создать заявку')),
+        ]))),
+        const SizedBox(height: 8),
+        ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.work_outline), title: const Text('Мои активные заявки'), trailing: Text('$active')),
+        if (_orders == null) const Center(child: CircularProgressIndicator()) else ..._orders!.where((o) => !['paid_out','cancelled','expired','refunded'].contains(o['status'])).take(3).map((o) => OrderCard(order: o, onTap: () => _openOrder(o['id'] as String))),
+        TextButton(onPressed: () => setState(() => _tab = 1), child: const Text('Все мои работы')),
+      ],
     );
   }
 
@@ -398,4 +458,44 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
       ),
     );
   }
+}
+
+
+class _CustomerProfileTab extends StatefulWidget {
+  final Future<void> Function() onLogout;
+  const _CustomerProfileTab({required this.onLogout});
+  @override
+  State<_CustomerProfileTab> createState() => _CustomerProfileTabState();
+}
+
+class _CustomerProfileTabState extends State<_CustomerProfileTab> {
+  late final TextEditingController _name;
+  bool _busy = false;
+  @override
+  void initState() {
+    super.initState();
+    _name = TextEditingController(text: (Api.instance.user?['name'] as String?) ?? '');
+  }
+  @override
+  void dispose() { _name.dispose(); super.dispose(); }
+  Future<void> _save() async {
+    setState(() => _busy = true);
+    try {
+      await Api.instance.updateProfile({'name': _name.text.trim()});
+      if (mounted) toast(context, 'Профиль сохранён');
+    } on ApiException catch (e) { if (mounted) toast(context, e.message); }
+    if (mounted) setState(() => _busy = false);
+  }
+  @override
+  Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(12), children: [
+    const Text('Профиль заказчика', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+    const SizedBox(height: 10),
+    TextField(controller: _name, decoration: const InputDecoration(labelText: 'Имя', border: OutlineInputBorder())),
+    const SizedBox(height: 8),
+    Text('Телефон: ${Api.instance.user?['phone'] ?? ''}'),
+    const SizedBox(height: 12),
+    FilledButton(onPressed: _busy ? null : _save, child: Text(_busy ? 'Сохраняем…' : 'Сохранить')),
+    const SizedBox(height: 8),
+    OutlinedButton.icon(onPressed: widget.onLogout, icon: const Icon(Icons.logout), label: const Text('Выйти')),
+  ]);
 }

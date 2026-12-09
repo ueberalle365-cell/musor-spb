@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'push_service.dart';
 import 'map.dart';
 import 'order.dart';
 import 'ui.dart';
@@ -23,7 +24,7 @@ class _ContractorHomeState extends State<ContractorHome> {
   void initState() {
     super.initState();
     // Подтягиваем профиль, чтобы статус «проверен» появился без перезапуска.
-    _timer = Timer.periodic(const Duration(seconds: 30), (_) => _refreshProfile());
+    _timer = Timer.periodic(const Duration(seconds: 60), (_) => _refreshProfile());
   }
 
   @override
@@ -46,6 +47,7 @@ class _ContractorHomeState extends State<ContractorHome> {
   }
 
   Future<void> _logout() async {
+    await PushService.instance.unregisterDevice();
     await Api.instance.logout();
     widget.onChanged();
   }
@@ -64,10 +66,12 @@ class _ContractorHomeState extends State<ContractorHome> {
       ),
       body: pages[_tab],
       bottomNavigationBar: NavigationBar(
+        height: 62,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         selectedIndex: _tab,
         onDestinationSelected: (i) => setState(() => _tab = i),
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.list_alt), label: 'Заявки'),
+          NavigationDestination(icon: Icon(Icons.home_outlined), label: 'Дом'),
           NavigationDestination(icon: Icon(Icons.work_outline), label: 'Мои работы'),
           NavigationDestination(icon: Icon(Icons.person_outline), label: 'Профиль'),
         ],
@@ -88,7 +92,8 @@ class _OrdersTabState extends State<_OrdersTab> {
   List<Map<String, dynamic>>? _orders;
   String? _error;
   late String _district;
-  bool _showMap = false;
+  bool _showMap = true;
+  bool _loading = false;
   Timer? _timer;
 
   @override
@@ -97,7 +102,7 @@ class _OrdersTabState extends State<_OrdersTab> {
     final home = (Api.instance.user?['profile'] as Map<String, dynamic>?)?['home_district'] as String?;
     _district = (home == null || home.isEmpty) ? 'all' : home;
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 20), (_) async { await Api.instance.syncPendingDeletes(); await _load(); });
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) async { await Api.instance.syncPendingDeletes(); await _load(); });
   }
 
   @override
@@ -107,6 +112,8 @@ class _OrdersTabState extends State<_OrdersTab> {
   }
 
   Future<void> _load() async {
+    if (_loading) return;
+    _loading = true;
     try {
       final list = widget.feed ? await Api.instance.nearby(_district) : await Api.instance.myOrders();
       if (mounted) {
@@ -119,6 +126,8 @@ class _OrdersTabState extends State<_OrdersTab> {
       if (mounted) {
         setState(() => _error = e.message);
       }
+    } finally {
+      _loading = false;
     }
   }
 
@@ -278,7 +287,7 @@ class _ProfileTabState extends State<_ProfileTab> {
           for (final d in districts) ChoiceChip(label: Text(d['name'] as String), selected: _homes.contains(d['id']), onSelected: (v) => setState(() { if (v) { _homes.add(d['id'] as String); } else { _homes.remove(d['id']); } }))
         ]),
         const SizedBox(height: 4),
-        const Text('Районы можно не выбирать — тогда поиск заявок будет идти по всему городу. Выносить и вывозить могут все исполнители.', style: TextStyle(fontSize: 12)),
+        const Text('Если районы не выбраны, поиск идёт по всему городу.', style: TextStyle(fontSize: 12)),
         const SizedBox(height: 16),
         FilledButton(onPressed: _busy ? null : _save, child: Text(_busy ? 'Сохраняем…' : 'Сохранить')),
         const SizedBox(height: 8),
