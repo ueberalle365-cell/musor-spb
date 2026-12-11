@@ -124,20 +124,21 @@ jobs:
           }
           EOF
           # Новые библиотеки AndroidX требуют compileSdk 36+, а плагины (file_picker и др.) собраны с 34/35.
-          # Поднимаем compileSdk у всех Android-модулей до 36 (на targetSdk и minSdk это не влияет).
+          # Поднимаем compileSdk у всех библиотечных модулей-плагинов до 36 (на targetSdk и minSdk это не влияет).
           cat > ~/.gradle/init.d/compile-sdk.gradle <<'EOF'
+          // Подписка на afterEvaluate делается до выполнения build.gradle модуля,
+          // поэтому наш код срабатывает раньше внутренней фиксации настроек Android-плагина.
+          // Значение compileSdk здесь НЕ читаем: чтение блокирует последующую запись.
           allprojects { p ->
-              def bump = {
-                  def ext = p.extensions.findByName('android')
-                  if (ext == null) return
-                  def cur = 0
-                  try { cur = (ext.compileSdk ?: 0) as int } catch (ignored) { cur = 0 }
-                  if (cur < 36) {
-                      try { ext.compileSdk = 36 } catch (ignored) { ext.compileSdkVersion(36) }
+              p.afterEvaluate {
+                  if (p.plugins.hasPlugin('com.android.library')) {
+                      try {
+                          p.extensions.getByName('android').compileSdk = 36
+                      } catch (Throwable t) {
+                          println("compile-sdk.gradle: " + p.name + ": " + t.message)
+                      }
                   }
               }
-              p.plugins.withId('com.android.library') { p.afterEvaluate(bump) }
-              p.plugins.withId('com.android.application') { p.afterEvaluate(bump) }
           }
           EOF
           flutter build apk --release --dart-define=API_URL="$API_URL" \
