@@ -121,7 +121,7 @@ class _OrderScreenState extends State<OrderScreen> {
         ...offers.map((o) => ListTile(
           title: Text('${o['contractor_name']} — ${rub(o['price'] as num)}'),
           subtitle: Text(o['status'] as String),
-          trailing: Wrap(mainAxisSize: MainAxisSize.min, children: [
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             IconButton(tooltip: 'Чат', icon: const Icon(Icons.chat_bubble_outline), onPressed: () => Navigator.pop(ctx, {'action':'chat','contractor_id':o['contractor_id'] as String})),
             if (mayAccept && o['status'] == 'pending') IconButton(tooltip: 'Принять цену', icon: const Icon(Icons.check_circle_outline), onPressed: () => Navigator.pop(ctx, {'action':'accept','offer_id':o['id'] as String})),
           ]),
@@ -300,7 +300,7 @@ class _OrderScreenState extends State<OrderScreen> {
         if ((status == 'open' || status == 'awaiting_payment') && !isContractor)
           OutlinedButton.icon(onPressed: _showOffers, icon: const Icon(Icons.handshake_outlined), label: const Text('Предложения и чаты')),
         if (o['can_chat'] == true && !['offline_pending'].contains(status))
-          FilledButton.tonalIcon(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId, contractorId: contractor?['id']?.toString() ?? (isContractor ? Api.instance.user?['id']?.toString() : null)))), icon: const Icon(Icons.chat_bubble_outline), label: const Text('Чат по заявке')),
+          FilledButton.tonalIcon(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId, contractorId: contractor?['id']?.toString() ?? (isContractor ? Api.instance.userId : null)))), icon: const Icon(Icons.chat_bubble_outline), label: const Text('Чат по заявке')),
         if (exact != null || approx != null) ...[
           const SizedBox(height: 12),
           MapPreview(point: exact ?? approx!, approximate: exact == null),

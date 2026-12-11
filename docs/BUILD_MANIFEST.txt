@@ -32,3 +32,7 @@ SHA-256 исходного ZIP: b01a6a45d8b040804ff82460aea3841d8f9a97589edfe58a
 - Flutter: синтаксис всех файлов app/lib/*.dart проверен парсером tree-sitter-dart (ошибок нет), все вызовы Api.* и импорты разрешаются. flutter analyze и компиляция Dart не выполнялись (нет Flutter SDK) — их выполняет workflow Build APK.
 - backend/Dockerfile: добавлено копирование admin.html (без него страница /admin падала в Docker-образе).
 - docs/TrashOut_policy_v1_7_source.docx перенесён в docs/archive/ (устаревшая редакция).
+
+Исправления по логу GitHub Actions (flutter analyze, 11.12.2026):
+- order.dart: Wrap не имеет параметра mainAxisSize — заменён на Row(mainAxisSize: MainAxisSize.min).
+- order.dart, chat.dart: выражение «условие ? Api.instance.user?['id']?.toString() : null» анализатор разбирал как вложенный тернарный оператор (ошибки non_bool_condition, missing_identifier, expected_token). Заменено на новый геттер Api.userId.

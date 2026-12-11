@@ -34,6 +34,12 @@ class Api {
   Map<String, dynamic>? config;
   bool isOnline = false;
   bool get isContractor => user?['role'] == 'contractor';
+  String? get userId {
+    final u = user;
+    if (u == null) return null;
+    final id = u['id'];
+    return id == null ? null : id.toString();
+  }
   Map<String, String> get imageHeaders => token == null ? const {} : {'Authorization': 'Bearer $token'};
 
   Future<SharedPreferences> get _prefs => SharedPreferences.getInstance();

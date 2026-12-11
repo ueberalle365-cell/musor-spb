@@ -21,7 +21,7 @@ class _OrderChatScreenState extends State<OrderChatScreen> {
   bool _busy = false;
   bool _loading = false;
   String? _error;
-  String? get _threadId => widget.contractorId ?? (Api.instance.isContractor ? Api.instance.user?['id']?.toString() : null);
+  String? get _threadId => widget.contractorId ?? (Api.instance.isContractor ? Api.instance.userId : null);
 
   @override void initState() { super.initState(); _load(); _timer = Timer.periodic(const Duration(seconds: 10), (_) => _load()); }
   @override void dispose() { _timer?.cancel(); _text.dispose(); super.dispose(); }
