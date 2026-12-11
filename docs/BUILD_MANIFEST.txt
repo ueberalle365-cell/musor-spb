@@ -1,0 +1,34 @@
+TrashOut — manifest рабочей сборки 1.9
+Дата подготовки: 10.12.2026
+Версия Flutter-клиента: 0.4.0+4
+Каноническая исходная база: TrashOut_v6_4_от клода.zip + контрольный APK от 09.12.2026
+SHA-256 исходного ZIP: b01a6a45d8b040804ff82460aea3841d8f9a97589edfe58a740dc1769046a0e2
+
+Проверки, выполненные в среде подготовки:
+- node --check backend/server.js — успешно
+- node --check backend/test.js — успешно
+- cd backend && npm test — 33 policy regression tests passed
+- архивная проверка: будет выполнена после упаковки репозитория
+- исходный ZIP не изменялся
+- исходный APK не изменялся
+
+Ограничения проверки:
+- Flutter SDK и Dart SDK в среде подготовки отсутствуют; flutter analyze и flutter build apk локально не выполнялись.
+- В репозитории есть .github/workflows/build-apk.yml: создаёт Android-каркас, запускает flutter pub get, flutter analyze и собирает release APK.
+- Факт успешной сборки APK подтверждается только зелёным запуском GitHub Actions с заданным API_URL.
+- Реальный банковский/платёжный партнёр, фактическое пополнение, KYC, внешний вывод средств и банковские webhooks не подключены. MOCK_PAYMENTS=0 по умолчанию; внешний вывод API выключен.
+
+Команды локального запуска backend:
+  cd backend
+  npm test
+  cp .env.example .env
+  # заполнить backend/.env
+  npm start
+
+Для APK на физическом Android-телефоне задать API_URL при сборке на адрес сервера, доступный телефону. Для закрытого тестирования допускается Tailscale IP с портом backend; для production требуется HTTPS.
+
+Проверка и уборка перед упаковкой (11.12.2026):
+- backend: npm test на Node.js 22.23.5 — 33 policy regression tests passed.
+- Flutter: синтаксис всех файлов app/lib/*.dart проверен парсером tree-sitter-dart (ошибок нет), все вызовы Api.* и импорты разрешаются. flutter analyze и компиляция Dart не выполнялись (нет Flutter SDK) — их выполняет workflow Build APK.
+- backend/Dockerfile: добавлено копирование admin.html (без него страница /admin падала в Docker-образе).
+- docs/TrashOut_policy_v1_7_source.docx перенесён в docs/archive/ (устаревшая редакция).

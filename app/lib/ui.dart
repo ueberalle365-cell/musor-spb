@@ -49,6 +49,8 @@ const Map<String, String> kStatusLabels = {
   'paid_out': 'Выполнена',
   'cancelled': 'Отменена',
   'disputed': 'Спор',
+  'decision_pending': 'Ожидает принятия решения',
+  'cancellation_review': 'Отмена на рассмотрении',
   'refunded': 'Возврат средств',
   'expired': 'Истекла',
 };

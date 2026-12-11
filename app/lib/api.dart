@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:math' as math;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -33,6 +34,7 @@ class Api {
   Map<String, dynamic>? config;
   bool isOnline = false;
   bool get isContractor => user?['role'] == 'contractor';
+  Map<String, String> get imageHeaders => token == null ? const {} : {'Authorization': 'Bearer $token'};
 
   Future<SharedPreferences> get _prefs => SharedPreferences.getInstance();
 
@@ -119,7 +121,17 @@ class Api {
     'tariff': {'carry_out': {'bag':9000,'bigbag':9000}}, 'floor_surcharge':3000,
     'bounds': {'south':59.6,'north':60.25,'west':29.55,'east':30.85},
   };
-  Future<void> sendCode(String phone) async { await _req('POST', '/auth/send', body: {'phone': phone}); }
+  Future<String> _deviceId() async {
+    final p = await _prefs;
+    var id = p.getString('trashout_device_id');
+    if (id == null || id.length < 16) {
+      final random = math.Random.secure();
+      id = List.generate(48, (_) => random.nextInt(16).toRadixString(16)).join();
+      await p.setString('trashout_device_id', id);
+    }
+    return id;
+  }
+  Future<void> sendCode(String phone) async { await _req('POST', '/auth/send', body: {'phone': phone, 'device_id': await _deviceId()}); }
   Future<void> verify(String phone, String code, String name) async {
     final d = (await _req('POST', '/auth/verify', body: {'phone': phone, 'code': code, 'name': name})) as Map<String, dynamic>;
     token = d['token'] as String; user = d['user'] as Map<String, dynamic>; await _save();
@@ -229,21 +241,52 @@ class Api {
   Future<void> accept(String id) async { await _req('POST', '/orders/$id/accept'); }
   Future<void> setStatus(String id, String status) async { await _req('POST', '/orders/$id/status', body: {'status': status}); }
   Future<void> release(String id) async { await _req('POST', '/orders/$id/release'); }
+  Future<void> extendTime(String id) async { await _req('POST', '/orders/$id/extend-time'); }
   Future<void> confirm(String id) async { await _req('POST', '/orders/$id/confirm'); }
+  Future<void> requestAccountDeletion() async { await _req('POST', '/me/delete-request'); await refreshMe(); }
+  Future<void> cancelAccountDeletion() async { await _req('POST', '/me/delete-request/cancel'); await refreshMe(); }
+  Future<Map<String, dynamic>> wallet() async => (await _req('GET', '/wallet')) as Map<String, dynamic>;
+  Future<List<Map<String, dynamic>>> walletTransactions() async => (await _req('GET', '/wallet/transactions') as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  Future<List<Map<String, dynamic>>> walletNotifications() async => (await _req('GET', '/wallet/notifications') as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
   Future<void> cancel(String id) async { await _req('POST', '/orders/$id/cancel'); }
   Future<void> dispute(String id, String reason) async { await _req('POST', '/orders/$id/dispute', body: {'reason': reason}); }
+  Future<void> acceptDisputeDecision(String disputeId) async { await _req('POST', '/disputes/$disputeId/accept-decision'); }
+  Future<void> appealDisputeDecision(String disputeId, String reason) async { await _req('POST', '/disputes/$disputeId/appeal', body: {'reason': reason}); }
   Future<void> review(String id, int stars, String text) async { await _req('POST', '/orders/$id/review', body: {'stars': stars, 'text': text}); }
   Future<void> uploadPhoto(String id, Uint8List bytes) async { await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes)}); }
 
-  /// Отправляет новый кадр на сервер. Сервер проверяет точный дубликат и,
-  /// если настроена vision-модель, сравнивает содержимое двух фотографий.
-  Future<void> uploadArrivalPhoto(String id, Uint8List bytes, List<dynamic> referencePhotos) async {
-    await _req('POST', '/orders/$id/photos', body: {'data': base64Encode(bytes)});
+  Future<List<Map<String, dynamic>>> messages(String id, {int? after, String? contractorId}) async {
+    final query = <String, String>{};
+    if (after != null) query['after'] = '$after';
+    if (contractorId != null) query['contractor_id'] = contractorId;
+    return (await _req('GET', '/orders/$id/messages', query: query.isEmpty ? null : query) as List)
+        .map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
-  Future<List<Map<String, dynamic>>> messages(String id, {int? after}) async =>
-      (await _req('GET', '/orders/$id/messages', query: after == null ? null : {'after': '$after'}) as List)
-          .map((e) => Map<String, dynamic>.from(e as Map)).toList();
-  Future<void> sendMessage(String id, String text) async { await _req('POST', '/orders/$id/messages', body: {'text': text}); }
+  Future<void> sendMessage(String id, String text, {String? contractorId}) async {
+    await _req('POST', '/orders/$id/messages', body: {'text': text, if (contractorId != null) 'contractor_id': contractorId});
+  }
+  Future<void> sendChatAttachment(String id, String filename, String mimeType, Uint8List bytes, {String? contractorId}) async {
+    await _req('POST', '/orders/$id/attachments', body: {
+      'filename': filename, 'mime_type': mimeType, 'data': base64Encode(bytes),
+      if (contractorId != null) 'contractor_id': contractorId,
+    });
+  }
+  Future<Uint8List> downloadChatAttachment(String id, String messageId, {String? contractorId}) async {
+    var uri = Uri.parse('$kApiUrl/orders/$id/attachments/$messageId');
+    if (contractorId != null) uri = uri.replace(queryParameters: {'contractor_id': contractorId});
+    final headers = <String, String>{};
+    if (token != null) headers['Authorization'] = 'Bearer $token';
+    try {
+      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 30));
+      if (response.statusCode >= 400) throw ApiException('Не удалось получить вложение (${response.statusCode})');
+      isOnline = true;
+      return response.bodyBytes;
+    } catch (e) {
+      isOnline = false;
+      if (e is ApiException) rethrow;
+      throw ApiException('Нет подключения к серверу');
+    }
+  }
   Future<void> offerPrice(String id, int rubles) async { await _req('POST', '/orders/$id/offer', body: {'price': rubles}); }
   Future<void> acceptOffer(String id, String offerId) async { await _req('POST', '/orders/$id/offer/$offerId/accept'); }
   Future<List<Map<String, dynamic>>> offers(String id) async => (await _req('GET', '/orders/$id/offers') as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();

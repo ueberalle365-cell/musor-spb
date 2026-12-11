@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'wallet.dart';
 import 'push_service.dart';
 import 'map.dart';
 import 'order.dart';
@@ -216,6 +217,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
   DateTime? _date;
   int? _fromHour;
   int? _toHour;
+  DateTime? _expiresAt;
   int _priceValue = 90;
   LatLng? _point;
   final List<Uint8List> _photos = [];
@@ -266,6 +268,30 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
     final startAt = DateTime(d.year, d.month, d.day, start.hour);
     if (startAt.isBefore(now)) { toast(context, 'Время начала должно быть в будущем'); return; }
     setState(() { _date = d; _fromHour = start.hour; _toHour = finish.hour; });
+  }
+
+  Future<void> _pickExpiry() async {
+    final now = DateTime.now();
+    final maxExpiry = now.add(const Duration(hours: 72));
+    final initial = _expiresAt ?? maxExpiry;
+    final date = await showDatePicker(
+      context: context,
+      initialDate: initial.isBefore(now) ? now : initial,
+      firstDate: DateTime(now.year, now.month, now.day),
+      lastDate: DateTime(now.year, now.month, now.day).add(const Duration(days: 4)),
+      helpText: 'Дата окончания актуальности заявки',
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(initial),
+      helpText: 'Время окончания актуальности',
+    );
+    if (time == null || !mounted) return;
+    final picked = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    if (!picked.isAfter(now)) { toast(context, 'Срок актуальности должен быть в будущем'); return; }
+    if (picked.isAfter(maxExpiry)) { toast(context, 'Максимальный срок актуальности — 72 часа с момента публикации'); return; }
+    setState(() => _expiresAt = picked);
   }
 
   Future<void> _addPhoto(ImageSource source) async {
@@ -319,6 +345,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
         'scheduled_until': DateTime(_date!.year, _date!.month, _date!.day, _toHour!).millisecondsSinceEpoch ~/ 1000,
         'comment': _comment.text.trim(),
         'price': chosenPrice,
+        'expires_at': _expiresAt?.millisecondsSinceEpoch == null ? null : _expiresAt!.millisecondsSinceEpoch ~/ 1000,
         'photos': _photos.map((b) => base64Encode(b)).toList(),
       });
       if (o['offline'] == true) { if (mounted) { toast(context, 'Заявка сохранена. Она будет опубликована после подключения к интернету.'); Navigator.pop(context); } return; }
@@ -402,6 +429,16 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
             label: Text(_date == null ? 'Время: выбрать интервал С — До' : '${two(_date!.day)}.${two(_date!.month)}.${_date!.year}  ${two(_fromHour!)}:00 — ${two(_toHour!)}:00'),
           ),
           const SizedBox(height: 6),
+          Row(children: [
+            Expanded(child: OutlinedButton.icon(
+              onPressed: _pickExpiry,
+              icon: const Icon(Icons.hourglass_bottom),
+              label: Text(_expiresAt == null ? 'Срок: не определён (до 72 ч)' : 'Действует до ${two(_expiresAt!.day)}.${two(_expiresAt!.month)} ${two(_expiresAt!.hour)}:${two(_expiresAt!.minute)}'),
+            )),
+            if (_expiresAt != null) IconButton(tooltip: 'Сбросить срок на максимум 72 часа', onPressed: () => setState(() => _expiresAt = null), icon: const Icon(Icons.clear)),
+          ]),
+          const Text('Заявка действует не более 72 часов. За 30 минут до окончания она скрывается от новых исполнителей; при сроке короче 30 минут — сразу. Уже начатый торг или чат сохраняет доступ до истечения срока.', style: TextStyle(fontSize: 11, color: Colors.black54)),
+          const SizedBox(height: 6),
           TextField(
             controller: _comment,
             maxLines: 2,
@@ -448,7 +485,7 @@ class _CreateOrderScreenState extends State<CreateOrderScreen> {
           TextField(controller: _priceController, keyboardType: TextInputType.number, onChanged: (v) { final n = int.tryParse(v); if (n != null) setState(() => _priceValue = n.clamp(90, 90000).toInt()); }, decoration: const InputDecoration(labelText: 'Ваша цена (руб.)', helperText: 'От 90 до 90 000 ₽', border: OutlineInputBorder())),
           Slider(value: _priceValue.toDouble(), min: 90, max: 90000, divisions: 999, label: '$_priceValue ₽', onChanged: (v) { setState(() { _priceValue = v.round(); _priceController.text = '$_priceValue'; _priceController.selection = TextSelection.collapsed(offset: _priceController.text.length); }); }),
           const SizedBox(height: 4),
-          const Text('Деньги удерживаются до подтверждения выполнения.', style: TextStyle(fontSize: 12)),
+          const Text('После завершения заказчик подтверждает отсутствие претензий или открывает спор в течение 24 часов (заказ до 3 000 ₽) либо 48 часов (от 3 000 ₽). При подтверждении деньги сразу зачисляются исполнителю на виртуальный счёт; внешний вывод доступен через 24 часа.', style: TextStyle(fontSize: 12)),
           const SizedBox(height: 12),
           FilledButton(
             onPressed: _busy ? null : _submit,
@@ -470,18 +507,35 @@ class _CustomerProfileTab extends StatefulWidget {
 
 class _CustomerProfileTabState extends State<_CustomerProfileTab> {
   late final TextEditingController _name;
+  late final TextEditingController _birthDate;
+  bool _guardianConsent = false;
   bool _busy = false;
   @override
   void initState() {
     super.initState();
-    _name = TextEditingController(text: (Api.instance.user?['name'] as String?) ?? '');
+    final u = Api.instance.user ?? <String, dynamic>{};
+    _name = TextEditingController(text: (u['name'] as String?) ?? '');
+    _birthDate = TextEditingController(text: (u['birth_date'] as String?) ?? '');
+    _guardianConsent = u['guardian_consent'] == true;
   }
   @override
-  void dispose() { _name.dispose(); super.dispose(); }
+  void dispose() { _name.dispose(); _birthDate.dispose(); super.dispose(); }
+  Future<void> _pickBirthDate() async {
+    final existing = DateTime.tryParse(_birthDate.text);
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: existing ?? DateTime(now.year - 25, now.month, now.day),
+      firstDate: DateTime(1900),
+      lastDate: now,
+      helpText: 'Дата рождения',
+    );
+    if (picked != null) setState(() => _birthDate.text = '${picked.year.toString().padLeft(4,'0')}-${picked.month.toString().padLeft(2,'0')}-${picked.day.toString().padLeft(2,'0')}');
+  }
   Future<void> _save() async {
     setState(() => _busy = true);
     try {
-      await Api.instance.updateProfile({'name': _name.text.trim()});
+      await Api.instance.updateProfile({'name': _name.text.trim(), 'birth_date': _birthDate.text.trim(), 'guardian_consent': _guardianConsent});
       if (mounted) toast(context, 'Профиль сохранён');
     } on ApiException catch (e) { if (mounted) toast(context, e.message); }
     if (mounted) setState(() => _busy = false);
@@ -489,8 +543,14 @@ class _CustomerProfileTabState extends State<_CustomerProfileTab> {
   @override
   Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(12), children: [
     const Text('Профиль заказчика', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+    const WalletSummaryCard(),
+    const AccountDeletionCard(),
     const SizedBox(height: 10),
     TextField(controller: _name, decoration: const InputDecoration(labelText: 'Имя', border: OutlineInputBorder())),
+    const SizedBox(height: 8),
+    TextField(controller: _birthDate, readOnly: true, onTap: _pickBirthDate, decoration: const InputDecoration(labelText: 'Дата рождения (для режима исполнителя)', hintText: 'ГГГГ-ММ-ДД', border: OutlineInputBorder(), suffixIcon: Icon(Icons.calendar_today))),
+    CheckboxListTile(contentPadding: EdgeInsets.zero, value: _guardianConsent, onChanged: (v) => setState(() => _guardianConsent = v ?? false), title: const Text('Мне предоставлено согласие родителя/законного представителя (для несовершеннолетних)'), controlAffinity: ListTileControlAffinity.leading),
+    const Text('Для несовершеннолетних исполнителей дополнительно требуется подтверждённый банковским партнёром порядок идентификации и выплат. До этого приём платных заказов несовершеннолетними отключён.', style: TextStyle(fontSize: 12, color: Colors.grey)),
     const SizedBox(height: 8),
     Text('Телефон: ${Api.instance.user?['phone'] ?? ''}'),
     const SizedBox(height: 12),

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'wallet.dart';
 import 'push_service.dart';
 import 'map.dart';
 import 'order.dart';
@@ -204,6 +205,8 @@ class _ProfileTab extends StatefulWidget {
 
 class _ProfileTabState extends State<_ProfileTab> {
   late final TextEditingController _name;
+  late final TextEditingController _birthDate;
+  bool _guardianConsent = false;
   String _legal = 'individual';
   final Set<String> _homes = <String>{};
   bool _busy = false;
@@ -214,6 +217,8 @@ class _ProfileTabState extends State<_ProfileTab> {
     final u = Api.instance.user!;
     final p = (u['profile'] as Map<String, dynamic>?) ?? <String, dynamic>{};
     _name = TextEditingController(text: (u['name'] as String?) ?? '');
+    _birthDate = TextEditingController(text: (u['birth_date'] as String?) ?? '');
+    _guardianConsent = u['guardian_consent'] == true;
     final savedLegal = (p['contractor_status'] as String?) ?? (p['legal_type'] as String?) ?? 'individual';
     _legal = ({'npd': 'individual', 'ip': 'company', 'ooo': 'company'}[savedLegal] ?? savedLegal);
     if (!['company', 'individual'].contains(_legal)) _legal = 'individual';
@@ -224,14 +229,23 @@ class _ProfileTabState extends State<_ProfileTab> {
   @override
   void dispose() {
     _name.dispose();
+    _birthDate.dispose();
     super.dispose();
   }
 
+  Future<void> _pickBirthDate() async {
+    final existing = DateTime.tryParse(_birthDate.text);
+    final now = DateTime.now();
+    final picked = await showDatePicker(context: context, initialDate: existing ?? DateTime(now.year-25, now.month, now.day), firstDate: DateTime(1900), lastDate: now, helpText: 'Дата рождения');
+    if (picked != null) setState(() => _birthDate.text = '${picked.year.toString().padLeft(4,'0')}-${picked.month.toString().padLeft(2,'0')}-${picked.day.toString().padLeft(2,'0')}');
+  }
   Future<void> _save() async {
     setState(() => _busy = true);
     try {
       await Api.instance.updateProfile({
         'name': _name.text.trim(),
+        'birth_date': _birthDate.text.trim(),
+        'guardian_consent': _guardianConsent,
         'legal_type': _legal,
         'home_districts': _homes.toList(),
       });
@@ -259,6 +273,8 @@ class _ProfileTabState extends State<_ProfileTab> {
     return ListView(
       padding: const EdgeInsets.all(10),
       children: [
+        const WalletSummaryCard(),
+        const AccountDeletionCard(),
         Row(
           children: [
             Icon(Icons.person_pin_circle_outlined, color: Colors.green),
@@ -278,6 +294,10 @@ class _ProfileTabState extends State<_ProfileTab> {
           controller: _name,
           decoration: const InputDecoration(labelText: 'Имя', border: OutlineInputBorder()),
         ),
+        const SizedBox(height: 6),
+        TextField(controller: _birthDate, readOnly: true, onTap: _pickBirthDate, decoration: const InputDecoration(labelText: 'Дата рождения', hintText: 'ГГГГ-ММ-ДД', border: OutlineInputBorder(), suffixIcon: Icon(Icons.calendar_today))),
+        CheckboxListTile(contentPadding: EdgeInsets.zero, value: _guardianConsent, onChanged: (v) => setState(() => _guardianConsent = v ?? false), title: const Text('Есть согласие родителя/законного представителя (для несовершеннолетних)'), controlAffinity: ListTileControlAffinity.leading),
+        const Text('Приём платных заказов несовершеннолетними включается только после подтверждения банковского партнёра по KYC и выплатам.', style: TextStyle(fontSize: 12, color: Colors.grey)),
         const SizedBox(height: 6),
         PickerField(label: 'Статус', value: _legal, items: const [MapEntry('company', 'Компания'), MapEntry('individual', 'Физ.лицо')], onChanged: (v) => setState(() => _legal = v ?? 'individual')),
         const SizedBox(height: 8),

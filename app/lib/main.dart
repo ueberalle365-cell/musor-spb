@@ -25,7 +25,7 @@ class App extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       scaffoldMessengerKey: trashOutMessengerKey,
       navigatorKey: trashOutNavigatorKey,
-      theme: ThemeData(colorSchemeSeed: const Color(0xFF008C83), useMaterial3: true, visualDensity: VisualDensity.compact, inputDecorationTheme: const InputDecorationTheme(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8))),
+      theme: ThemeData(colorSchemeSeed: const Color(0xFF015F5D), useMaterial3: true, visualDensity: VisualDensity.compact, inputDecorationTheme: const InputDecorationTheme(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8))),
       home: const Root(),
     );
   }

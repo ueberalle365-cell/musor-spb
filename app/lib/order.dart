@@ -80,17 +80,19 @@ class _OrderScreenState extends State<OrderScreen> {
     final url = _o?['pay_url'] as String?;
     if (url != null) {
       await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    } else if (mounted) {
+      toast(context, 'Платёжный партнёр ещё не подключён. Черновик сохранён, но оплатить и опубликовать заказ пока нельзя.');
     }
   }
 
-  Future<void> _arrivalPhoto() async {
+  Future<void> _reportPhoto() async {
     try {
-      final x = await ImagePicker().pickImage(source: ImageSource.camera, maxWidth: 1280, imageQuality: 70);
+      final x = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 1600, imageQuality: 80);
       if (x == null) {
         return;
       }
       final bytes = await x.readAsBytes();
-      await _run(() => Api.instance.uploadArrivalPhoto(widget.orderId, bytes, _o?['photos'] as List<dynamic>? ?? const []));
+      await _run(() => Api.instance.uploadPhoto(widget.orderId, bytes));
     } catch (_) {
       if (mounted) {
         toast(context, 'Не удалось получить фото');
@@ -113,8 +115,25 @@ class _OrderScreenState extends State<OrderScreen> {
       final offers = await Api.instance.offers(widget.orderId);
       if (!mounted) return;
       if (offers.isEmpty) { toast(context, 'Предложений пока нет'); return; }
-      final selected = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Предложения исполнителей')), ...offers.map((o) => ListTile(title: Text('${o['contractor_name']} — ${rub(o['price'] as num)}'), subtitle: Text(o['status'] as String), trailing: o['status'] == 'pending' ? const Icon(Icons.check_circle_outline) : null, onTap: o['status'] == 'pending' ? () => Navigator.pop(ctx, o['id'] as String) : null))])));
-      if (selected != null) await _run(() => Api.instance.acceptOffer(widget.orderId, selected));
+      final mayAccept = _o?['status'] == 'open';
+      final action = await showModalBottomSheet<Map<String, String>>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [
+        const ListTile(title: Text('Предложения исполнителей'), subtitle: Text('Можно обсудить условия в отдельном чате с каждым исполнителем.')),
+        ...offers.map((o) => ListTile(
+          title: Text('${o['contractor_name']} — ${rub(o['price'] as num)}'),
+          subtitle: Text(o['status'] as String),
+          trailing: Wrap(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(tooltip: 'Чат', icon: const Icon(Icons.chat_bubble_outline), onPressed: () => Navigator.pop(ctx, {'action':'chat','contractor_id':o['contractor_id'] as String})),
+            if (mayAccept && o['status'] == 'pending') IconButton(tooltip: 'Принять цену', icon: const Icon(Icons.check_circle_outline), onPressed: () => Navigator.pop(ctx, {'action':'accept','offer_id':o['id'] as String})),
+          ]),
+        )),
+      ])));
+      if (action == null || !mounted) return;
+      if (action['action'] == 'accept' && action['offer_id'] != null) {
+        await _run(() => Api.instance.acceptOffer(widget.orderId, action['offer_id']!));
+      } else if (action['action'] == 'chat' && action['contractor_id'] != null) {
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId, contractorId: action['contractor_id'])));
+        await _load();
+      }
     } on ApiException catch (e) { if (mounted) toast(context, e.message); }
   }
 
@@ -123,7 +142,7 @@ class _OrderScreenState extends State<OrderScreen> {
       insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 76),
       child: SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
         Align(alignment: Alignment.centerRight, child: IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close))),
-        Flexible(child: ConstrainedBox(constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height - 190), child: InteractiveViewer(child: Image.network(url, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, size: 60))))),
+        Flexible(child: ConstrainedBox(constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height - 190), child: InteractiveViewer(child: Image.network(url, headers: Api.instance.imageHeaders, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, size: 60))))),
         const SizedBox(height: 10),
       ])),
     ));
@@ -143,14 +162,33 @@ class _OrderScreenState extends State<OrderScreen> {
         break;
       case 'cancel_fee':
         if (await askConfirm(context, 'Отменить заявку?',
-            'Исполнитель уже назначен. Удерживается 20% стоимости, остальное вернётся.')) {
+            'После принятия заказа может применяться компенсация по утверждённой шкале. Для суммы свыше 1 000 ₽ отмену рассматривает модератор.')) {
           await _run(() => api.cancel(id));
+        }
+        break;
+      case 'confirm_no_claims':
+        if (await askConfirm(context, 'Подтвердить отсутствие претензий?',
+            'Исполнитель сразу получит причитающиеся деньги на виртуальный счёт. Внешний вывод будет доступен через 24 часа. После подтверждения открыть спор по этому заказу нельзя.')) {
+          await _run(() => api.confirm(id));
         }
         break;
       case 'dispute':
         final reason = await askText(context, 'Что не так?', 'Например: вывезен не весь мусор');
         if (reason != null && reason.isNotEmpty) {
           await _run(() => api.dispute(id, reason));
+        }
+        break;
+      case 'accept_decision':
+        final dispute = _o?['dispute'] as Map<String, dynamic>?;
+        if (dispute != null && await askConfirm(context, 'Согласиться с решением?', 'Решение станет окончательным, деньги будут распределены, подать апелляцию после этого нельзя.')) {
+          await _run(() => api.acceptDisputeDecision(dispute['id'] as String));
+        }
+        break;
+      case 'appeal':
+        final dispute = _o?['dispute'] as Map<String, dynamic>?;
+        final reason = await askText(context, 'Подать апелляцию', 'Укажите, с чем именно вы не согласны и какие обстоятельства не были учтены.');
+        if (dispute != null && reason != null && reason.trim().length >= 5) {
+          await _run(() => api.appealDisputeDecision(dispute['id'] as String, reason.trim()));
         }
         break;
       case 'accept':
@@ -165,11 +203,14 @@ class _OrderScreenState extends State<OrderScreen> {
       case 'done':
         await _run(() => api.setStatus(id, 'done'));
         break;
-      case 'add_arrival_photo':
-        await _arrivalPhoto();
+      case 'add_report_photo':
+        await _reportPhoto();
+        break;
+      case 'extend_time':
+        await _run(() => api.extendTime(id));
         break;
       case 'release':
-        if (await askConfirm(context, 'Отказаться от заявки?', 'Это даст штрафной балл.')) {
+        if (await askConfirm(context, 'Отказаться от заявки?', 'Денежного штрафа нет, но рейтинг исполнителя снизится на 0,1. За пропуск срока прибытия начисляется отдельный штрафной балл.')) {
           await _run(() => api.release(id), popAfter: true);
         }
         break;
@@ -179,16 +220,20 @@ class _OrderScreenState extends State<OrderScreen> {
   static const Map<String, String> _labels = {
     'pay': 'Оплатить',
     'cancel': 'Отменить заявку',
-    'cancel_fee': 'Отменить (штраф 20%)',
+    'cancel_fee': 'Отменить после принятия',
+    'confirm_no_claims': 'Претензий нет — зачислить исполнителю',
     'dispute': 'Есть проблема',
+    'accept_decision': 'Согласен с решением',
+    'appeal': 'Подать апелляцию',
     'accept': 'Принять заявку',
     'en_route': 'Выехал',
     'arrived': 'Я на месте',
     'done': 'Работа завершена',
-    'add_arrival_photo': 'Сделать фото до начала работ',
+    'add_report_photo': 'Добавить фото в отчёт',
+    'extend_time': 'Добавить 20 минут',
     'release': 'Отказаться',
   };
-  static const Set<String> _secondary = {'cancel', 'cancel_fee', 'dispute', 'release'};
+  static const Set<String> _secondary = {'cancel', 'cancel_fee', 'dispute', 'release', 'add_report_photo'};
 
   Widget _row(String k, String v) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
@@ -233,6 +278,14 @@ class _OrderScreenState extends State<OrderScreen> {
         const SizedBox(height: 12),
         _row(isContractor ? 'Вам заплатят' : 'Стоимость', amount == null ? '' : rub(amount as num)),
         _row('Когда', o['scheduled_until'] is int ? '${fmtDate(o['scheduled_at'] as int)} — ${fmtDate(o['scheduled_until'] as int)}' : fmtDate(o['scheduled_at'] as int)),
+        if (['accepted','en_route'].contains(status) && o['execution_deadline'] is int)
+          _row('На месте до', fmtDate(o['execution_deadline'] as int)),
+        if (status == 'done')
+          const Text('Заказчик может подтвердить «Претензий нет» — тогда деньги сразу зачисляются исполнителю на виртуальный счёт. Иначе спор можно открыть в течение 24 часов для суммы менее 3 000 ₽ или 48 часов для суммы 3 000 ₽ и выше.', style: TextStyle(fontSize: 12, color: Colors.black54)),
+        if (status == 'disputed' && o['dispute'] is Map<String, dynamic> && (o['dispute'] as Map<String, dynamic>)['status'] == 'decision_pending')
+          Text('Модератор вынес решение. До ${fmtDate((o['dispute'] as Map<String, dynamic>)['appeal_deadline'] as int)} можно согласиться или подать апелляцию. При согласии деньги распределяются окончательно.', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+        if (status == 'disputed' && o['dispute'] is Map<String, dynamic> && (o['dispute'] as Map<String, dynamic>)['status'] == 'appeal_open')
+          const Text('Апелляция зарегистрирована. Средства остаются замороженными до окончательного решения.', style: TextStyle(fontSize: 12, color: Colors.black54)),
         _row('Район', '${o['district_name']}'),
         if (o['address'] != null) _row('Адрес', o['address'] as String),
         _row('Этаж', '${o['floor']}, лифт: ${(o['elevator'] as bool) ? 'есть' : 'нет'}'),
@@ -242,12 +295,12 @@ class _OrderScreenState extends State<OrderScreen> {
           _row('Заказчик', '${o['customer_name'] ?? ''} ${o['customer_phone']}'),
         if (contractor != null)
           _row('Исполнитель', '${contractor['name']} +${contractor['phone']}  ★ ${(contractor['rating'] as num).toStringAsFixed(1)}'),
-        if (status == 'awaiting_payment' && isContractor)
+        if (status == 'open' && isContractor)
           OutlinedButton.icon(onPressed: _busy ? null : _makeOffer, icon: const Icon(Icons.price_change), label: const Text('Предложить свою цену')),
-        if (status == 'awaiting_payment' && !isContractor)
-          OutlinedButton.icon(onPressed: _showOffers, icon: const Icon(Icons.handshake_outlined), label: const Text('Посмотреть предложения')),
-        if ((contractor != null || (isContractor && exact != null)) && !['offline_pending'].contains(status))
-          FilledButton.tonalIcon(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId))), icon: const Icon(Icons.chat_bubble_outline), label: const Text('Чат по заявке')),
+        if ((status == 'open' || status == 'awaiting_payment') && !isContractor)
+          OutlinedButton.icon(onPressed: _showOffers, icon: const Icon(Icons.handshake_outlined), label: const Text('Предложения и чаты')),
+        if (o['can_chat'] == true && !['offline_pending'].contains(status))
+          FilledButton.tonalIcon(onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderChatScreen(orderId: widget.orderId, contractorId: contractor?['id']?.toString() ?? (isContractor ? Api.instance.user?['id']?.toString() : null)))), icon: const Icon(Icons.chat_bubble_outline), label: const Text('Чат по заявке')),
         if (exact != null || approx != null) ...[
           const SizedBox(height: 12),
           MapPreview(point: exact ?? approx!, approximate: exact == null),
@@ -260,7 +313,7 @@ class _OrderScreenState extends State<OrderScreen> {
         if (photos.isNotEmpty) ...[
           const SizedBox(height: 12),
           const Text('Фото', style: TextStyle(fontWeight: FontWeight.w600)),
-          const Text('Проверяется сходство структуры кадра и отсутствие повторного снимка. Это предварительная проверка, не ИИ-распознавание предметов.', style: TextStyle(fontSize: 11, color: Colors.black54)),
+          const Text('Фото можно приложить по желанию. Геометка и метаданные не обязательны.', style: TextStyle(fontSize: 11, color: Colors.black54)),
           const SizedBox(height: 8),
           SizedBox(
             height: 110,
@@ -272,25 +325,10 @@ class _OrderScreenState extends State<OrderScreen> {
                 children: [
                   GestureDetector(onTap: () => _openPhoto(photos[i]['url'] as String), child: ClipRRect(
                     borderRadius: BorderRadius.circular(8),
-                    child: Image.network(photos[i]['url'] as String, width: 96, height: 84, fit: BoxFit.cover,
+                    child: Image.network(photos[i]['url'] as String, headers: Api.instance.imageHeaders, width: 96, height: 84, fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => const SizedBox(width: 96, height: 84, child: Icon(Icons.broken_image))),
                   )),
-                  Text(photos[i]['kind'] == 'before' ? 'Фото заказчика' : photos[i]['kind'] == 'arrival' ? 'Прибытие · до работ' : 'Фото', style: const TextStyle(fontSize: 12)),
-                  if (photos[i]['kind'] == 'arrival' && photos[i]['vision_status'] == 'completed') ...[
-                    Text(
-                      photos[i]['scene_match'] == true && photos[i]['distinct_view'] == true
-                          ? 'ИИ-проверка: та же обстановка, новый кадр'
-                          : photos[i]['scene_match'] == false
-                              ? 'Внимание: обстановка отличается от фото заказчика'
-                              : photos[i]['distinct_view'] == false
-                                  ? 'Внимание: кадр может быть повтором исходного'
-                                  : 'ИИ не смог уверенно сравнить фотографии',
-                      style: TextStyle(fontSize: 11, color: (photos[i]['scene_match'] == true && photos[i]['distinct_view'] == true) ? Colors.green : Colors.deepOrange),
-                    ),
-                    if (photos[i]['vision_note'] is String && (photos[i]['vision_note'] as String).isNotEmpty)
-                      Text(photos[i]['vision_note'] as String, style: const TextStyle(fontSize: 11, color: Colors.black54)),
-                  ] else if (photos[i]['kind'] == 'arrival')
-                    const Text('ИИ-сравнение недоступно. Фото сохранено; проверка не выполнена.', style: TextStyle(fontSize: 11, color: Colors.deepOrange)),
+                  Text(photos[i]['kind'] == 'before' ? 'Фото заказчика' : photos[i]['kind'] == 'report' ? 'Фото отчёта' : 'Фото', style: const TextStyle(fontSize: 12)),
                 ],
               ),
             ),
@@ -305,7 +343,7 @@ class _OrderScreenState extends State<OrderScreen> {
                 : FilledButton(onPressed: _busy ? null : () => _act(a), child: Text(_labels[a] ?? a)),
           ),
         if (status == 'awaiting_payment')
-          const Text('После оплаты вернитесь в приложение — статус обновится сам.', style: TextStyle(fontSize: 12)),
+          const Text('Черновик сохранён. Публикация и исполнение начнутся после успешной оплаты. Платёжный партнёр пока не подключён; демо-оплата доступна только в тестовой конфигурации.', style: TextStyle(fontSize: 12)),
       ],
     );
   }
