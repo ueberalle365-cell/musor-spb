@@ -123,6 +123,23 @@ jobs:
               }
           }
           EOF
+          # Новые библиотеки AndroidX требуют compileSdk 36+, а плагины (file_picker и др.) собраны с 34/35.
+          # Поднимаем compileSdk у всех Android-модулей до 36 (на targetSdk и minSdk это не влияет).
+          cat > ~/.gradle/init.d/compile-sdk.gradle <<'EOF'
+          allprojects { p ->
+              def bump = {
+                  def ext = p.extensions.findByName('android')
+                  if (ext == null) return
+                  def cur = 0
+                  try { cur = (ext.compileSdk ?: 0) as int } catch (ignored) { cur = 0 }
+                  if (cur < 36) {
+                      try { ext.compileSdk = 36 } catch (ignored) { ext.compileSdkVersion(36) }
+                  }
+              }
+              p.plugins.withId('com.android.library') { p.afterEvaluate(bump) }
+              p.plugins.withId('com.android.application') { p.afterEvaluate(bump) }
+          }
+          EOF
           flutter build apk --release --dart-define=API_URL="$API_URL" \
             --dart-define=FIREBASE_API_KEY="$FIREBASE_API_KEY" \
             --dart-define=FIREBASE_APP_ID="$FIREBASE_APP_ID" \
