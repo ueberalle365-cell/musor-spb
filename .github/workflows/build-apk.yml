@@ -1,136 +1,25 @@
-name: Build APK
+name: Backend regression tests
 
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
-    paths: ['app/**', '.github/workflows/build-apk.yml']
+    paths: ['backend/**', '.github/workflows/backend-tests.yml']
+  pull_request:
+    paths: ['backend/**', '.github/workflows/backend-tests.yml']
+  workflow_dispatch:
 
 jobs:
-  apk:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Проверка адреса сервера
-        env:
-          API_URL: ${{ vars.API_URL }}
-        run: |
-          if [ -z "$API_URL" ]; then
-            echo "::error::Не задана переменная API_URL (Settings → Secrets and variables → Actions → Variables). Пример: https://api.example.ru"
-            exit 1
-          fi
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-node@v4
         with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Создать Android-каркас и подставить наш код
+          node-version: '22'
+      - name: Syntax check
         run: |
-          set -euo pipefail
-          flutter create --platforms=android --org ru.trashout --project-name trashout build_app
-
-          # Наш код, ресурсы (иконка внутри приложения) и зависимости
-          rm -rf build_app/lib build_app/test build_app/analysis_options.yaml
-          cp -r app/lib build_app/lib
-          cp -r app/assets build_app/assets
-          cp app/pubspec.yaml build_app/pubspec.yaml
-
-          # Фирменная иконка TrashOut для всех плотностей Android
-          cp -R app/android_res/mipmap-* build_app/android/app/src/main/res/
-
-          python3 - <<'PY'
-          import re, pathlib, sys
-
-          # ---------- AndroidManifest.xml ----------
-          mp = pathlib.Path('build_app/android/app/src/main/AndroidManifest.xml')
-          m = mp.read_text(encoding='utf-8')
-
-          # 1. Разрешения (добавляем только те, которых ещё нет)
-          perms = ''
-          for p in ('android.permission.INTERNET', 'android.permission.POST_NOTIFICATIONS'):
-              if p not in m:
-                  perms += '    <uses-permission android:name="%s"/>\n' % p
-          m = re.sub(r'(\s*)<application\b', lambda x: '\n' + perms + '    <application', m, count=1) if perms else m
-
-          # 2. Атрибуты тега <application>: добавляем недостающие, ничего не дублируем
-          def fix_app(match):
-              tag = match.group(0)
-              if 'android:usesCleartextTraffic' not in tag:
-                  tag = tag.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
-              if 'android:icon=' not in tag:
-                  tag = tag.replace('<application', '<application android:icon="@mipmap/ic_launcher"', 1)
-              tag = tag.replace('android:label="trashout"', 'android:label="TrashOut"')
-              return tag
-          m = re.sub(r'<application\b[^>]*>', fix_app, m, count=1, flags=re.S)
-          mp.write_text(m, encoding='utf-8')
-
-          app_tag = re.search(r'<application\b[^>]*>', m, re.S).group(0)
-          for attr in ('android:icon', 'android:label', 'android:usesCleartextTraffic'):
-              if len(re.findall(re.escape(attr) + '=', app_tag)) != 1:
-                  sys.exit('Ошибка манифеста: атрибут %s должен встречаться ровно один раз' % attr)
-          for p in ('android.permission.INTERNET', 'android.permission.POST_NOTIFICATIONS'):
-              if m.count('"%s"' % p) != 1:
-                  sys.exit('Ошибка манифеста: разрешение %s должно быть ровно одно' % p)
-
-          # ---------- minSdk: не ниже 23 (нужно Firebase), но и не ниже минимума самого Flutter ----------
-          gp = pathlib.Path('build_app/android/app/build.gradle.kts')
-          if gp.exists():
-              g = gp.read_text(encoding='utf-8')
-              g2 = g.replace('minSdk = flutter.minSdkVersion', 'minSdk = maxOf(flutter.minSdkVersion, 23)')
-          else:
-              gp = pathlib.Path('build_app/android/app/build.gradle')
-              g = gp.read_text(encoding='utf-8')
-              g2 = g.replace('minSdkVersion flutter.minSdkVersion', 'minSdkVersion Math.max(flutter.minSdkVersion, 23)')
-          if g2 == g:
-              sys.exit('Не удалось задать minSdk в %s: формат файла шаблона Flutter изменился' % gp)
-          gp.write_text(g2, encoding='utf-8')
-          print('Манифест и minSdk настроены')
-          PY
-
-          grep -n "uses-permission\|usesCleartextTraffic\|android:label\|android:icon" build_app/android/app/src/main/AndroidManifest.xml
-          grep -n "minSdk" build_app/android/app/build.gradle*
-
-      - name: Зависимости и проверка кода
-        working-directory: build_app
-        run: |
-          flutter pub get
-          # Падает только на настоящих ошибках компиляции; замечания по стилю не мешают
-          flutter analyze --no-fatal-infos --no-fatal-warnings
-
-      - name: Сборка APK
-        working-directory: build_app
-        env:
-          API_URL: ${{ vars.API_URL }}
-          FIREBASE_API_KEY: ${{ vars.FIREBASE_API_KEY }}
-          FIREBASE_APP_ID: ${{ vars.FIREBASE_APP_ID }}
-          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
-          FIREBASE_MESSAGING_SENDER_ID: ${{ vars.FIREBASE_MESSAGING_SENDER_ID }}
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat > ~/.gradle/init.d/no-lint.gradle <<'EOF'
-          allprojects {
-              tasks.configureEach { t ->
-                  if (t.name.startsWith('lintVital') || t.name.startsWith('lintAnalyze')) {
-                      t.enabled = false
-                  }
-              }
-          }
-          EOF
-          flutter build apk --release --dart-define=API_URL="$API_URL" \
-            --dart-define=FIREBASE_API_KEY="$FIREBASE_API_KEY" \
-            --dart-define=FIREBASE_APP_ID="$FIREBASE_APP_ID" \
-            --dart-define=FIREBASE_PROJECT_ID="$FIREBASE_PROJECT_ID" \
-            --dart-define=FIREBASE_MESSAGING_SENDER_ID="$FIREBASE_MESSAGING_SENDER_ID"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: trashout-apk
-          path: build_app/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
+          node --check backend/server.js
+          node --check backend/test.js
+      - name: Policy regression suite
+        working-directory: backend
+        run: npm test
