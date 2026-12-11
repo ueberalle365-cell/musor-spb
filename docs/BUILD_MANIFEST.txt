@@ -36,3 +36,6 @@ SHA-256 исходного ZIP: b01a6a45d8b040804ff82460aea3841d8f9a97589edfe58a
 Исправления по логу GitHub Actions (flutter analyze, 11.12.2026):
 - order.dart: Wrap не имеет параметра mainAxisSize — заменён на Row(mainAxisSize: MainAxisSize.min).
 - order.dart, chat.dart: выражение «условие ? Api.instance.user?['id']?.toString() : null» анализатор разбирал как вложенный тернарный оператор (ошибки non_bool_condition, missing_identifier, expected_token). Заменено на новый геттер Api.userId.
+
+Исправление по логу сборки Gradle (11.12.2026):
+- build-apk.yml: ошибка «библиотеки требуют compileSdk 36+, file_picker собран против android-34». В шаге «Сборка APK» добавлен init-скрипт Gradle (compile-sdk.gradle), поднимающий compileSdk всех Android-модулей до 36. targetSdk и minSdk не меняются.
